@@ -1563,6 +1563,10 @@ type MoonData = {
   inclination: number
   longitudeAscendingNode: number
   nodeRateDegreesPerDay?: number
+  // Moon orbits are measured from the parent's equator unless marked as
+  // ecliptic-referenced (Earth's Moon, and the stylised JWST halo).
+  orbitReference?: 'ecliptic'
+  // Display-only: retrograde orbits come from an inclination above 90 deg.
   retrograde?: boolean
   isSpacecraft?: boolean
   modelSpanMetres?: number
@@ -1865,6 +1869,7 @@ const majorMoons: MoonData[] = [
     inclination: 5.145,
     longitudeAscendingNode: 125.0445,
     nodeRateDegreesPerDay: -0.0529538,
+    orbitReference: 'ecliptic',
   },
 
   {
@@ -1896,6 +1901,7 @@ const majorMoons: MoonData[] = [
     phaseOffset: 35,
     inclination: 28,
     longitudeAscendingNode: 112,
+    orbitReference: 'ecliptic',
     isSpacecraft: true,
     modelSpanMetres: 21,
   },
@@ -2380,6 +2386,29 @@ function getBodyRotationMatrix(
   time: JulianDate,
   moon: MoonData | undefined = undefined
 ) {
+  // Moons without their own spin data are tidally locked: they turn once per
+  // orbit about their orbit normal, keeping longitude 0 (local -X) towards
+  // the parent.
+  if (
+    moon &&
+    !moon.isSpacecraft &&
+    !namedBodySpins[name]
+  ) {
+    return Matrix3.multiply(
+      getMoonOrbitFrame(
+        moon,
+        time
+      ),
+      Matrix3.fromRotationZ(
+        getMoonOrbitAngle(
+          moon,
+          time
+        )
+      ),
+      new Matrix3()
+    )
+  }
+
   const spin =
     getBodySpin(name, moon)
 
@@ -2759,17 +2788,13 @@ function getMoonOrbitAngle(
   const daysSinceJ2000 =
     getDaysSinceJ2000(time)
 
-  const direction =
-    moon.retrograde
-      ? -1
-      : 1
-
+  // Always forwards: an inclination above 90 deg already makes the motion
+  // retrograde, so flipping the direction as well would cancel it out.
   return degToRad(
     moon.phaseOffset -
     (moon.nodeRateDegreesPerDay ?? 0) *
     daysSinceJ2000
   ) +
-    direction *
     (
       daysSinceJ2000 /
       moon.orbitalPeriodDays
@@ -2779,12 +2804,23 @@ function getMoonOrbitAngle(
 }
 
 // Maps the moon's orbital plane (X towards the ascending node, Z along the
-// orbit normal) into scene coordinates.
+// orbit normal) into scene coordinates. Inclination and node are measured
+// from the parent's equator, so Saturn's moons share the ring plane and
+// Uranus's moons follow its sideways tilt.
 function getMoonOrbitFrame(
   moon: MoonData,
   time: JulianDate
 ): Matrix3 {
-  return Matrix3.multiply(
+  const parentSpin =
+    namedBodySpins[moon.parent]
+
+  const referenceFrame =
+    moon.orbitReference === 'ecliptic' ||
+    !parentSpin
+      ? Matrix3.IDENTITY
+      : getBodyPoleFrame(parentSpin)
+
+  const orbitPlane = Matrix3.multiply(
     Matrix3.fromRotationZ(
       getMoonNodeLongitude(
         moon,
@@ -2797,6 +2833,12 @@ function getMoonOrbitFrame(
       )
     ),
     new Matrix3()
+  )
+
+  return Matrix3.multiply(
+    referenceFrame,
+    orbitPlane,
+    orbitPlane
   )
 }
 
