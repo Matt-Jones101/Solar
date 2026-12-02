@@ -2285,9 +2285,14 @@ function getBodyRotationMatrix(
         degToRad(spin.phaseDegrees ?? 0)
       )
 
+  // The scene uses J2000 ecliptic coordinates. Earth's equatorial frame maps
+  // into it by rotating -obliquity about the equinox (X) axis, which puts the
+  // north pole at ecliptic longitude 90 deg so it leans sunward in June.
   const axialTilt =
     Matrix3.fromRotationX(
-      degToRad(spin.axialTiltDegrees)
+      name === 'Earth'
+        ? -J2000_OBLIQUITY
+        : degToRad(spin.axialTiltDegrees)
     )
 
   // EllipsoidGeometry maps the centre of an equirectangular texture (the
