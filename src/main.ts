@@ -1562,6 +1562,7 @@ type MoonData = {
   phaseOffset: number
   inclination: number
   longitudeAscendingNode: number
+  nodeRateDegreesPerDay?: number
   retrograde?: boolean
   isSpacecraft?: boolean
   modelSpanMetres?: number
@@ -1856,9 +1857,14 @@ const majorMoons: MoonData[] = [
     orbitRadius: 384_400_000,
     orbitalPeriodDays: 27.3217,
     colour: '#c9c7bc',
-    phaseOffset: 45,
-    inclination: 5.1,
-    longitudeAscendingNode: 125,
+    // Mean elements at J2000 (Meeus): mean longitude 218.3165 deg, node
+    // 125.0445 deg regressing 0.0529538 deg/day. The phase is the mean
+    // longitude measured from the node. The orbit stays circular, so the
+    // Moon can still be up to ~6 deg (about half a day) from its true place.
+    phaseOffset: 93.272,
+    inclination: 5.145,
+    longitudeAscendingNode: 125.0445,
+    nodeRateDegreesPerDay: -0.0529538,
   },
 
   {
@@ -2601,15 +2607,16 @@ function getPlanetOrbitNormal(
 }
 
 function getMoonOrbitNormal(
-  moon: MoonData
+  moon: MoonData,
+  time: JulianDate
 ): Cartesian3 {
-  return getOrbitPlaneNormal(
-    degToRad(
-      moon.inclination
+  return Matrix3.getColumn(
+    getMoonOrbitFrame(
+      moon,
+      time
     ),
-    degToRad(
-      moon.longitudeAscendingNode
-    )
+    2,
+    new Cartesian3()
   )
 }
 
@@ -2720,26 +2727,48 @@ function createOrbitPositions(
   return positions
 }
 
-function getMoonRelativePosition(
+function getDaysSinceJ2000(
+  time: JulianDate
+) {
+  return getJulianDay(
+    time
+  ) -
+    J2000_JULIAN_DAY
+}
+
+// Longitude of the ascending node. Most moons use a fixed node; Earth's Moon
+// regresses once every 18.6 years.
+function getMoonNodeLongitude(
   moon: MoonData,
-  time: JulianDate,
-  orbitRadius: number = moon.orbitRadius
-): Cartesian3 {
+  time: JulianDate
+) {
+  return degToRad(
+    moon.longitudeAscendingNode +
+    (moon.nodeRateDegreesPerDay ?? 0) *
+    getDaysSinceJ2000(time)
+  )
+}
+
+// Angle travelled along the orbit from the ascending node. phaseOffset is the
+// J2000 value. Subtracting the node's drift keeps the moon's mean longitude
+// advancing at the sidereal rate while the node itself moves.
+function getMoonOrbitAngle(
+  moon: MoonData,
+  time: JulianDate
+) {
   const daysSinceJ2000 =
-    getJulianDay(
-      time
-    ) -
-    2_451_545.0
+    getDaysSinceJ2000(time)
 
   const direction =
     moon.retrograde
       ? -1
       : 1
 
-  const orbitAngle =
-    degToRad(
-      moon.phaseOffset
-    ) +
+  return degToRad(
+    moon.phaseOffset -
+    (moon.nodeRateDegreesPerDay ?? 0) *
+    daysSinceJ2000
+  ) +
     direction *
     (
       daysSinceJ2000 /
@@ -2747,22 +2776,57 @@ function getMoonRelativePosition(
     ) *
     Math.PI *
     2
+}
 
-  return orbitalPlaneToWorld(
+// Maps the moon's orbital plane (X towards the ascending node, Z along the
+// orbit normal) into scene coordinates.
+function getMoonOrbitFrame(
+  moon: MoonData,
+  time: JulianDate
+): Matrix3 {
+  return Matrix3.multiply(
+    Matrix3.fromRotationZ(
+      getMoonNodeLongitude(
+        moon,
+        time
+      )
+    ),
+    Matrix3.fromRotationX(
+      degToRad(
+        moon.inclination
+      )
+    ),
+    new Matrix3()
+  )
+}
+
+function getMoonRelativePosition(
+  moon: MoonData,
+  time: JulianDate,
+  orbitRadius: number = moon.orbitRadius
+): Cartesian3 {
+  const orbitAngle =
+    getMoonOrbitAngle(
+      moon,
+      time
+    )
+
+  return Matrix3.multiplyByVector(
+    getMoonOrbitFrame(
+      moon,
+      time
+    ),
+    new Cartesian3(
       orbitRadius * Math.cos(
         orbitAngle
       ),
       orbitRadius * Math.sin(
         orbitAngle
       ),
-      degToRad(
-        moon.inclination
-      ),
-      degToRad(
-        moon.longitudeAscendingNode
-      ),
       0
-    )
+    ),
+    new Cartesian3()
+  )
 }
 
 function getMoonPosition(
@@ -2786,10 +2850,17 @@ function getMoonPosition(
 function createMoonOrbitPositions(
   moon: MoonData,
   parentPosition: Cartesian3,
+  time: JulianDate,
   segments: number = 144,
   orbitRadius: number = moon.orbitRadius
 ): Cartesian3[] {
   const positions: Cartesian3[] = []
+
+  const orbitFrame =
+    getMoonOrbitFrame(
+      moon,
+      time
+    )
 
   for (let i = 0; i <= segments; i++) {
     const orbitAngle =
@@ -2800,20 +2871,18 @@ function createMoonOrbitPositions(
       2
 
     const relativePosition =
-      orbitalPlaneToWorld(
-        orbitRadius * Math.cos(
-          orbitAngle
+      Matrix3.multiplyByVector(
+        orbitFrame,
+        new Cartesian3(
+          orbitRadius * Math.cos(
+            orbitAngle
+          ),
+          orbitRadius * Math.sin(
+            orbitAngle
+          ),
+          0
         ),
-        orbitRadius * Math.sin(
-          orbitAngle
-        ),
-        degToRad(
-          moon.inclination
-        ),
-        degToRad(
-          moon.longitudeAscendingNode
-        ),
-        0
+        new Cartesian3()
       )
 
     positions.push(
@@ -2907,7 +2976,8 @@ function getPlutoCharonPhysicalPositions(
 
 function createPlutoBarycentricOrbitPositions(
   barycentre: Cartesian3,
-  orbitRadius: number
+  orbitRadius: number,
+  time: JulianDate
 ) {
   const charon =
     majorMoons.find(
@@ -2922,6 +2992,7 @@ function createPlutoBarycentricOrbitPositions(
   return createMoonOrbitPositions(
     charon,
     barycentre,
+    time,
     144,
     orbitRadius
   )
@@ -4469,7 +4540,8 @@ for (const planet of planets) {
           toRenderPositions(
             createPlutoBarycentricOrbitPositions(
               plutoCharonPositions.barycentre,
-              plutoCharonPositions.plutoOrbitRadius
+              plutoCharonPositions.plutoOrbitRadius,
+              viewer.clock.currentTime
             )
           )
         )
@@ -4659,7 +4731,8 @@ for (const moon of majorMoons) {
       toRenderPositions(
         createMoonOrbitPositions(
           moon,
-          parent.physicalPosition
+          parent.physicalPosition,
+          viewer.clock.currentTime
         )
       )
     )
@@ -4794,7 +4867,8 @@ for (const moon of majorMoons) {
     currentPosition: initialPosition,
     orbitNormal:
       getMoonOrbitNormal(
-        moon
+        moon,
+        viewer.clock.currentTime
       ),
     orbitPositions,
   })
@@ -7363,7 +7437,8 @@ function updateRenderedBodyPositions(
         toRenderPositions(
           createPlutoBarycentricOrbitPositions(
             plutoCharonPositions.barycentre,
-            plutoCharonPositions.plutoOrbitRadius
+            plutoCharonPositions.plutoOrbitRadius,
+            currentTime
           )
         )
       )
@@ -7404,6 +7479,7 @@ function updateRenderedBodyPositions(
           plutoCharonPositions
             ? plutoCharonPositions.barycentre
             : renderData.parent.physicalPosition,
+          currentTime,
           144,
           renderData.moon.name === 'Charon' &&
           plutoCharonPositions
