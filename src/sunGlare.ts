@@ -29,9 +29,8 @@ export type GlareOccluder = {
 const DISC_SAMPLES = 16
 
 // Beyond 1 AU the glare dims with distance, gentler than the inverse square
-// so it still reads at Neptune.
+// so it still reads at Neptune, and keeps fading the further out you go.
 const DISTANCE_DIMMING_POWER = 0.6
-const MINIMUM_DISTANCE_BRIGHTNESS = 0.1
 
 // How quickly the glare follows changes in cover, per second.
 const VISIBILITY_RATE = 10
@@ -464,12 +463,9 @@ export function updateSunGlare(
     )
 
   const distanceFade =
-    Math.max(
-      MINIMUM_DISTANCE_BRIGHTNESS,
-      Math.min(
-        1,
-        Math.pow(AU / distance, DISTANCE_DIMMING_POWER)
-      )
+    Math.min(
+      1,
+      Math.pow(AU / distance, DISTANCE_DIMMING_POWER)
     )
 
   const intensity =
