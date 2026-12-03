@@ -22,6 +22,11 @@ const moon = (name: string) => {
   if (!found) throw new Error(`No moon ${name}`)
   return found
 }
+const rotationOf = (...args: Parameters<typeof getBodyRotationMatrix>) => {
+  const rotation = getBodyRotationMatrix(...args)
+  if (!rotation) throw new Error(`No rotation for ${args[0]}`)
+  return rotation
+}
 const unit = (v: Cartesian3) => Cartesian3.normalize(v, new Cartesian3())
 const column = (m: Matrix3, i: number) => Matrix3.getColumn(m, i, new Cartesian3())
 const negate = (v: Cartesian3) => Cartesian3.negate(v, new Cartesian3())
@@ -39,7 +44,7 @@ describe('Earth', () => {
   it('tilts its north pole towards the Sun at the June solstice', () => {
     const time = at('2026-06-21T08:24:00Z')
     const sunDirection = unit(negate(getPlanetPosition(planet('Earth'), time)))
-    const pole = column(getBodyRotationMatrix('Earth', time), 2)
+    const pole = column(rotationOf('Earth', time), 2)
 
     expect(eclipticLongitude(sunDirection)).toBeCloseTo(90, 0)
     // sin(23.44 deg) = 0.398: the north pole leans fully sunward.
@@ -72,7 +77,7 @@ describe('Earth', () => {
   ])('faces Greenwich to the Sun at 12:00 UTC, within the equation of time (%s)', iso => {
     const time = at(iso)
     const sun = unit(negate(getPlanetPosition(planet('Earth'), time)))
-    const rotation = getBodyRotationMatrix('Earth', time)
+    const rotation = rotationOf('Earth', time)
     const pole = column(rotation, 2)
     // The texture's prime meridian maps to local -X.
     const greenwich = Matrix3.multiplyByVector(rotation, new Cartesian3(-1, 0, 0), new Cartesian3())
@@ -112,7 +117,7 @@ describe('Moon at known eclipses', () => {
     '2026-12-09T00:00:00Z',
   ])('keeps its near side towards Earth (%s)', iso => {
     const time = at(iso)
-    const rotation = getBodyRotationMatrix('Moon', time, moon('Moon'))
+    const rotation = rotationOf('Moon', time, moon('Moon'))
     const nearSide = Matrix3.multiplyByVector(rotation, new Cartesian3(-1, 0, 0), new Cartesian3())
     const toEarth = negate(getMoonRelativePosition(moon('Moon'), time))
     expect(angleBetween(nearSide, toEarth)).toBeLessThan(10)
@@ -167,7 +172,7 @@ describe('Spin axes', () => {
   const time = at('2026-06-21T00:00:00Z')
   const bodies = Object.keys(namedBodySpins).filter(name => name !== 'Moon')
   it.each(bodies)('%s axial tilt matches its table value', name => {
-    const pole = column(getBodyRotationMatrix(name, time), 2)
+    const pole = column(rotationOf(name, time), 2)
     const orbitNormal =
       name === 'Sun' ? new Cartesian3(0, 0, 1) : getPlanetOrbitNormal(planet(name), time)
     // Allow ~1 deg: the Sun's tilt is quoted against the ecliptic and table
@@ -184,7 +189,7 @@ describe('Spin axes', () => {
   it.fails('Moon axis stays 6.68° from its orbit normal (Cassini state)', () => {
     for (const iso of ['2020-01-01T00:00:00Z', '2026-06-21T00:00:00Z', '2030-01-01T00:00:00Z']) {
       const t = at(iso)
-      const pole = column(getBodyRotationMatrix('Moon', t, moon('Moon')), 2)
+      const pole = column(rotationOf('Moon', t, moon('Moon')), 2)
       const orbitNormal = getMoonOrbitNormal(moon('Moon'), t)
       expect(Math.abs(angleBetween(pole, orbitNormal) - 6.68)).toBeLessThan(0.2)
     }
@@ -198,7 +203,7 @@ describe('Moon orbit planes', () => {
     const p0 = getMoonRelativePosition(m, time)
     const p1 = getMoonRelativePosition(m, JulianDate.addSeconds(time, 600, new JulianDate()))
     const angularMomentum = Cartesian3.cross(p0, p1, new Cartesian3())
-    const parentPole = column(getBodyRotationMatrix(m.parent, time), 2)
+    const parentPole = column(rotationOf(m.parent, time), 2)
     return angleBetween(angularMomentum, parentPole)
   }
 
@@ -217,7 +222,7 @@ describe('Moon orbit planes', () => {
 
   it.each(['Io', 'Titan', 'Miranda', 'Triton', 'Charon'])('%s is tidally locked', name => {
     const m = moon(name)
-    const rotation = getBodyRotationMatrix(name, time, m)
+    const rotation = rotationOf(name, time, m)
     const nearSide = Matrix3.multiplyByVector(rotation, new Cartesian3(-1, 0, 0), new Cartesian3())
     expect(angleBetween(nearSide, negate(getMoonRelativePosition(m, time)))).toBeLessThan(1)
   })
