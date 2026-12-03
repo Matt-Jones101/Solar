@@ -103,6 +103,7 @@ import './timeline'
 import {
   julianDateFromJulianDay,
   julianDayFromJulianDate,
+  julianDayToCalendar,
 } from './calendar'
 import {
   getEventJulianDay,
@@ -110,8 +111,10 @@ import {
   loadHistoricalEvents,
 } from './historicalEvents'
 import {
+  areEventMarkersEnabled,
   latLonToLocal,
   pickEarthAtViewCentre,
+  setEventMarkersEnabled,
   pingEvent,
   resetEventClock,
   setHistoricalEvents,
@@ -120,6 +123,14 @@ import {
 import {
   createEventsDialog,
 } from './eventsDialog'
+import {
+  areBorderLabelsEnabled,
+  areBordersEnabled,
+  getBordersShell,
+  setBorderLabelsEnabled,
+  setBordersEnabled,
+  updateHistoricalBorders,
+} from './historicalBorders'
 
 const orbitOverlayCanvas =
   document.createElement('canvas')
@@ -2106,6 +2117,35 @@ createNumberControl(
   }
 )
 
+const historySection =
+  createSettingsSection(
+    'History on Earth'
+  )
+
+createCheckboxControl(
+  historySection,
+  'Historical borders',
+  'Shade countries and empires on Earth using the most recent historical-basemaps map at or before the current date. Borders before about 1500 are rough.',
+  areBordersEnabled,
+  setBordersEnabled
+)
+
+createCheckboxControl(
+  historySection,
+  'Country names',
+  'Label the larger countries and empires on the borders map.',
+  areBorderLabelsEnabled,
+  setBorderLabelsEnabled
+)
+
+createCheckboxControl(
+  historySection,
+  'Ping historical events',
+  'Pulse a marker on Earth when the clock passes an event from the Events list.',
+  areEventMarkersEnabled,
+  setEventMarkersEnabled
+)
+
 settingsPanel.append(
   settingsHeader,
   settingsTargetRow,
@@ -2116,7 +2156,8 @@ settingsPanel.append(
   gapSection,
   spacecraftCameraSection,
   globalOrbitSection,
-  cameraSection
+  cameraSection,
+  historySection
 )
 
 const infoButton =
@@ -6026,6 +6067,11 @@ function updateHistoricalEvents() {
     return
   }
 
+  const julianDay =
+    julianDayFromJulianDate(
+      viewer.clock.currentTime
+    )
+
   updateHistoricalEventMarkers(
     {
       position:
@@ -6034,11 +6080,28 @@ function updateHistoricalEvents() {
       radius:
         earthRenderData.planet.radius,
     },
-    julianDayFromJulianDate(
-      viewer.clock.currentTime
-    ),
+    julianDay,
     viewer.clock.shouldAnimate
   )
+
+  updateHistoricalBorders(
+    earthRenderData.currentPosition,
+    rotation,
+    earthRenderData.planet.radius,
+    julianDayToCalendar(
+      julianDay
+    ).year
+  )
+
+  const bordersShell =
+    getBordersShell()
+
+  if (bordersShell?.show) {
+    updateBodyDayNightMaterial(
+      bordersShell,
+      earthRenderData.currentPosition
+    )
+  }
 }
 
 
