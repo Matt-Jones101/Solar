@@ -1562,6 +1562,11 @@ type MoonData = {
   phaseOffset: number
   inclination: number
   longitudeAscendingNode: number
+  nodeRateDegreesPerDay?: number
+  // Moon orbits are measured from the parent's equator unless marked as
+  // ecliptic-referenced (Earth's Moon, and the stylised JWST halo).
+  orbitReference?: 'ecliptic'
+  // Display-only: retrograde orbits come from an inclination above 90 deg.
   retrograde?: boolean
   isSpacecraft?: boolean
   modelSpanMetres?: number
@@ -1570,9 +1575,14 @@ type MoonData = {
 type BodyTexture = string
 
 type BodySpin = {
+  // Negative periods mark retrograde rotation for the info panel.
   rotationPeriodHours: number
   axialTiltDegrees: number
   phaseDegrees?: number
+  // Spin axis (right-hand rule, so rotation is always counter-clockwise
+  // about it) in J2000 equatorial coordinates, from the IAU WGCCRE report.
+  poleRightAscensionDegrees?: number
+  poleDeclinationDegrees?: number
 }
 
 type LitBodyPrimitive = {
@@ -1851,9 +1861,15 @@ const majorMoons: MoonData[] = [
     orbitRadius: 384_400_000,
     orbitalPeriodDays: 27.3217,
     colour: '#c9c7bc',
-    phaseOffset: 45,
-    inclination: 5.1,
-    longitudeAscendingNode: 125,
+    // Mean elements at J2000 (Meeus): mean longitude 218.3165 deg, node
+    // 125.0445 deg regressing 0.0529538 deg/day. The phase is the mean
+    // longitude measured from the node. The orbit stays circular, so the
+    // Moon can still be up to ~6 deg (about half a day) from its true place.
+    phaseOffset: 93.272,
+    inclination: 5.145,
+    longitudeAscendingNode: 125.0445,
+    nodeRateDegreesPerDay: -0.0529538,
+    orbitReference: 'ecliptic',
   },
 
   {
@@ -1885,6 +1901,7 @@ const majorMoons: MoonData[] = [
     phaseOffset: 35,
     inclination: 28,
     longitudeAscendingNode: 112,
+    orbitReference: 'ecliptic',
     isSpacecraft: true,
     modelSpanMetres: 21,
   },
@@ -2133,52 +2150,81 @@ const majorMoons: MoonData[] = [
 ]
 
 // The exact meridian phase is only important for textured bodies. Earth uses
-// Greenwich sidereal time below; the remaining values keep their spin rates
-// physically plausible without introducing a second time system.
+// Greenwich sidereal time below and the Moon uses the IAU prime meridian; the
+// remaining values keep their spin rates physically plausible without
+// introducing a second time system.
+//
+// Pole directions are the IAU J2000 values. Venus and Uranus are listed by
+// their right-hand spin axis, which is the opposite end from the IAU "north"
+// pole, so every body can spin counter-clockwise about its axis.
 const namedBodySpins: Record<string, BodySpin> = {
   Sun: {
     rotationPeriodHours: 609.12,
     axialTiltDegrees: 7.25,
+    poleRightAscensionDegrees: 286.13,
+    poleDeclinationDegrees: 63.87,
   },
   Mercury: {
     rotationPeriodHours: 1_407.6,
     axialTiltDegrees: 0.03,
+    poleRightAscensionDegrees: 281.0103,
+    poleDeclinationDegrees: 61.4155,
   },
   Venus: {
     rotationPeriodHours: -5_832.5,
     axialTiltDegrees: 177.36,
+    poleRightAscensionDegrees: 92.76,
+    poleDeclinationDegrees: -67.16,
   },
   Earth: {
     rotationPeriodHours: 23.9344696,
     axialTiltDegrees: 23.43928,
+    poleRightAscensionDegrees: 0,
+    poleDeclinationDegrees: 90,
   },
   Mars: {
     rotationPeriodHours: 24.6229,
     axialTiltDegrees: 25.19,
+    poleRightAscensionDegrees: 317.681,
+    poleDeclinationDegrees: 52.887,
   },
   Jupiter: {
     rotationPeriodHours: 9.925,
     axialTiltDegrees: 3.13,
+    poleRightAscensionDegrees: 268.057,
+    poleDeclinationDegrees: 64.495,
   },
   Saturn: {
     rotationPeriodHours: 10.656,
     axialTiltDegrees: 26.73,
+    poleRightAscensionDegrees: 40.589,
+    poleDeclinationDegrees: 83.537,
   },
   Uranus: {
     rotationPeriodHours: -17.24,
     axialTiltDegrees: 97.77,
+    poleRightAscensionDegrees: 77.311,
+    poleDeclinationDegrees: 15.175,
   },
   Neptune: {
     rotationPeriodHours: 16.11,
     axialTiltDegrees: 28.32,
+    poleRightAscensionDegrees: 299.36,
+    poleDeclinationDegrees: 43.46,
   },
   Pluto: {
     rotationPeriodHours: -153.2928,
     axialTiltDegrees: 119.59,
+    poleRightAscensionDegrees: 132.993,
+    poleDeclinationDegrees: -6.163,
   },
   Moon: {
-    rotationPeriodHours: 655.728,
+    rotationPeriodHours: 655.7199,
     axialTiltDegrees: 6.68,
+    poleRightAscensionDegrees: 269.9949,
+    poleDeclinationDegrees: 66.5392,
+    // IAU W0: puts longitude 0 (the near side) toward the mean Earth.
+    phaseDegrees: 38.3213,
   },
 }
 
@@ -2233,6 +2279,83 @@ function getEarthGreenwichSiderealAngle(
   )
 }
 
+// The scene uses J2000 ecliptic coordinates. J2000 equatorial vectors map into
+// it by rotating -obliquity about the shared equinox (X) axis, which puts
+// Earth's north pole at ecliptic longitude 90 deg so it leans sunward in June.
+const ECLIPTIC_FROM_EQUATORIAL =
+  Matrix3.fromRotationX(
+    -J2000_OBLIQUITY
+  )
+
+const bodyPoleFrames =
+  new WeakMap<BodySpin, Matrix3>()
+
+// Returns the body's equatorial frame (no spin) in ecliptic coordinates.
+// Following the IAU convention, local X is the ascending node of the body's
+// equator on the Earth's J2000 equator and local Z is the spin axis. Bodies
+// without a known pole fall back to the ecliptic frame.
+function getBodyPoleFrame(
+  spin: BodySpin
+): Matrix3 {
+  const cached =
+    bodyPoleFrames.get(spin)
+
+  if (cached) {
+    return cached
+  }
+
+  let frame = Matrix3.IDENTITY
+
+  if (
+    spin.poleRightAscensionDegrees !== undefined &&
+    spin.poleDeclinationDegrees !== undefined
+  ) {
+    const ra =
+      degToRad(spin.poleRightAscensionDegrees)
+    const dec =
+      degToRad(spin.poleDeclinationDegrees)
+
+    const pole =
+      new Cartesian3(
+        Math.cos(dec) * Math.cos(ra),
+        Math.cos(dec) * Math.sin(ra),
+        Math.sin(dec)
+      )
+
+    const node =
+      new Cartesian3(
+        -Math.sin(ra),
+        Math.cos(ra),
+        0
+      )
+
+    const third =
+      Cartesian3.cross(
+        pole,
+        node,
+        new Cartesian3()
+      )
+
+    const equatorial =
+      new Matrix3(
+        node.x, third.x, pole.x,
+        node.y, third.y, pole.y,
+        node.z, third.z, pole.z
+      )
+
+    frame =
+      Matrix3.multiply(
+        ECLIPTIC_FROM_EQUATORIAL,
+        equatorial,
+        new Matrix3()
+      )
+  }
+
+  bodyPoleFrames.set(spin, frame)
+
+  return frame
+}
+
 function getBodySpin(
   name: string,
   moon: MoonData | undefined = undefined
@@ -2263,6 +2386,29 @@ function getBodyRotationMatrix(
   time: JulianDate,
   moon: MoonData | undefined = undefined
 ) {
+  // Moons without their own spin data are tidally locked: they turn once per
+  // orbit about their orbit normal, keeping longitude 0 (local -X) towards
+  // the parent.
+  if (
+    moon &&
+    !moon.isSpacecraft &&
+    !namedBodySpins[name]
+  ) {
+    return Matrix3.multiply(
+      getMoonOrbitFrame(
+        moon,
+        time
+      ),
+      Matrix3.fromRotationZ(
+        getMoonOrbitAngle(
+          moon,
+          time
+        )
+      ),
+      new Matrix3()
+    )
+  }
+
   const spin =
     getBodySpin(name, moon)
 
@@ -2270,6 +2416,8 @@ function getBodyRotationMatrix(
     return undefined
   }
 
+  // The pole frame already points the spin axis the right way, so the spin
+  // itself always runs forwards; the sign of the period is display-only.
   const spinAngle =
     name === 'Earth'
       ? getEarthGreenwichSiderealAngle(time)
@@ -2278,7 +2426,7 @@ function getBodyRotationMatrix(
           (getJulianDay(time) -
             J2000_JULIAN_DAY) *
           24 /
-          spin.rotationPeriodHours
+          Math.abs(spin.rotationPeriodHours)
         ) *
           Math.PI *
           2 +
@@ -2286,16 +2434,17 @@ function getBodyRotationMatrix(
       )
 
   const axialTilt =
-    Matrix3.fromRotationX(
-      degToRad(spin.axialTiltDegrees)
-    )
+    name === 'Earth'
+      ? ECLIPTIC_FROM_EQUATORIAL
+      : getBodyPoleFrame(spin)
 
   // EllipsoidGeometry maps the centre of an equirectangular texture (the
-  // Greenwich meridian in our Earth map) to its local negative-X axis. GMST
-  // is defined from positive X, so Earth needs this static half-turn before
-  // its sidereal spin is applied.
+  // Greenwich meridian in our Earth map, the near side in our Moon map) to
+  // its local negative-X axis. GMST and the IAU prime meridian angle are
+  // measured from positive X, so textured bodies need this static half-turn
+  // before their spin is applied.
   const textureMeridianOffset =
-    name === 'Earth'
+    name === 'Earth' || name === 'Moon'
       ? Math.PI
       : 0
 
@@ -2487,15 +2636,16 @@ function getPlanetOrbitNormal(
 }
 
 function getMoonOrbitNormal(
-  moon: MoonData
+  moon: MoonData,
+  time: JulianDate
 ): Cartesian3 {
-  return getOrbitPlaneNormal(
-    degToRad(
-      moon.inclination
+  return Matrix3.getColumn(
+    getMoonOrbitFrame(
+      moon,
+      time
     ),
-    degToRad(
-      moon.longitudeAscendingNode
-    )
+    2,
+    new Cartesian3()
   )
 }
 
@@ -2606,49 +2756,119 @@ function createOrbitPositions(
   return positions
 }
 
-function getMoonRelativePosition(
+function getDaysSinceJ2000(
+  time: JulianDate
+) {
+  return getJulianDay(
+    time
+  ) -
+    J2000_JULIAN_DAY
+}
+
+// Longitude of the ascending node. Most moons use a fixed node; Earth's Moon
+// regresses once every 18.6 years.
+function getMoonNodeLongitude(
   moon: MoonData,
-  time: JulianDate,
-  orbitRadius: number = moon.orbitRadius
-): Cartesian3 {
+  time: JulianDate
+) {
+  return degToRad(
+    moon.longitudeAscendingNode +
+    (moon.nodeRateDegreesPerDay ?? 0) *
+    getDaysSinceJ2000(time)
+  )
+}
+
+// Angle travelled along the orbit from the ascending node. phaseOffset is the
+// J2000 value. Subtracting the node's drift keeps the moon's mean longitude
+// advancing at the sidereal rate while the node itself moves.
+function getMoonOrbitAngle(
+  moon: MoonData,
+  time: JulianDate
+) {
   const daysSinceJ2000 =
-    getJulianDay(
-      time
-    ) -
-    2_451_545.0
+    getDaysSinceJ2000(time)
 
-  const direction =
-    moon.retrograde
-      ? -1
-      : 1
-
-  const orbitAngle =
-    degToRad(
-      moon.phaseOffset
-    ) +
-    direction *
+  // Always forwards: an inclination above 90 deg already makes the motion
+  // retrograde, so flipping the direction as well would cancel it out.
+  return degToRad(
+    moon.phaseOffset -
+    (moon.nodeRateDegreesPerDay ?? 0) *
+    daysSinceJ2000
+  ) +
     (
       daysSinceJ2000 /
       moon.orbitalPeriodDays
     ) *
     Math.PI *
     2
+}
 
-  return orbitalPlaneToWorld(
+// Maps the moon's orbital plane (X towards the ascending node, Z along the
+// orbit normal) into scene coordinates. Inclination and node are measured
+// from the parent's equator, so Saturn's moons share the ring plane and
+// Uranus's moons follow its sideways tilt.
+function getMoonOrbitFrame(
+  moon: MoonData,
+  time: JulianDate
+): Matrix3 {
+  const parentSpin =
+    namedBodySpins[moon.parent]
+
+  const referenceFrame =
+    moon.orbitReference === 'ecliptic' ||
+    !parentSpin
+      ? Matrix3.IDENTITY
+      : getBodyPoleFrame(parentSpin)
+
+  const orbitPlane = Matrix3.multiply(
+    Matrix3.fromRotationZ(
+      getMoonNodeLongitude(
+        moon,
+        time
+      )
+    ),
+    Matrix3.fromRotationX(
+      degToRad(
+        moon.inclination
+      )
+    ),
+    new Matrix3()
+  )
+
+  return Matrix3.multiply(
+    referenceFrame,
+    orbitPlane,
+    orbitPlane
+  )
+}
+
+function getMoonRelativePosition(
+  moon: MoonData,
+  time: JulianDate,
+  orbitRadius: number = moon.orbitRadius
+): Cartesian3 {
+  const orbitAngle =
+    getMoonOrbitAngle(
+      moon,
+      time
+    )
+
+  return Matrix3.multiplyByVector(
+    getMoonOrbitFrame(
+      moon,
+      time
+    ),
+    new Cartesian3(
       orbitRadius * Math.cos(
         orbitAngle
       ),
       orbitRadius * Math.sin(
         orbitAngle
       ),
-      degToRad(
-        moon.inclination
-      ),
-      degToRad(
-        moon.longitudeAscendingNode
-      ),
       0
-    )
+    ),
+    new Cartesian3()
+  )
 }
 
 function getMoonPosition(
@@ -2672,10 +2892,17 @@ function getMoonPosition(
 function createMoonOrbitPositions(
   moon: MoonData,
   parentPosition: Cartesian3,
+  time: JulianDate,
   segments: number = 144,
   orbitRadius: number = moon.orbitRadius
 ): Cartesian3[] {
   const positions: Cartesian3[] = []
+
+  const orbitFrame =
+    getMoonOrbitFrame(
+      moon,
+      time
+    )
 
   for (let i = 0; i <= segments; i++) {
     const orbitAngle =
@@ -2686,20 +2913,18 @@ function createMoonOrbitPositions(
       2
 
     const relativePosition =
-      orbitalPlaneToWorld(
-        orbitRadius * Math.cos(
-          orbitAngle
+      Matrix3.multiplyByVector(
+        orbitFrame,
+        new Cartesian3(
+          orbitRadius * Math.cos(
+            orbitAngle
+          ),
+          orbitRadius * Math.sin(
+            orbitAngle
+          ),
+          0
         ),
-        orbitRadius * Math.sin(
-          orbitAngle
-        ),
-        degToRad(
-          moon.inclination
-        ),
-        degToRad(
-          moon.longitudeAscendingNode
-        ),
-        0
+        new Cartesian3()
       )
 
     positions.push(
@@ -2793,7 +3018,8 @@ function getPlutoCharonPhysicalPositions(
 
 function createPlutoBarycentricOrbitPositions(
   barycentre: Cartesian3,
-  orbitRadius: number
+  orbitRadius: number,
+  time: JulianDate
 ) {
   const charon =
     majorMoons.find(
@@ -2808,6 +3034,7 @@ function createPlutoBarycentricOrbitPositions(
   return createMoonOrbitPositions(
     charon,
     barycentre,
+    time,
     144,
     orbitRadius
   )
@@ -4355,7 +4582,8 @@ for (const planet of planets) {
           toRenderPositions(
             createPlutoBarycentricOrbitPositions(
               plutoCharonPositions.barycentre,
-              plutoCharonPositions.plutoOrbitRadius
+              plutoCharonPositions.plutoOrbitRadius,
+              viewer.clock.currentTime
             )
           )
         )
@@ -4545,7 +4773,8 @@ for (const moon of majorMoons) {
       toRenderPositions(
         createMoonOrbitPositions(
           moon,
-          parent.physicalPosition
+          parent.physicalPosition,
+          viewer.clock.currentTime
         )
       )
     )
@@ -4680,7 +4909,8 @@ for (const moon of majorMoons) {
     currentPosition: initialPosition,
     orbitNormal:
       getMoonOrbitNormal(
-        moon
+        moon,
+        viewer.clock.currentTime
       ),
     orbitPositions,
   })
@@ -7249,7 +7479,8 @@ function updateRenderedBodyPositions(
         toRenderPositions(
           createPlutoBarycentricOrbitPositions(
             plutoCharonPositions.barycentre,
-            plutoCharonPositions.plutoOrbitRadius
+            plutoCharonPositions.plutoOrbitRadius,
+            currentTime
           )
         )
       )
@@ -7290,6 +7521,7 @@ function updateRenderedBodyPositions(
           plutoCharonPositions
             ? plutoCharonPositions.barycentre
             : renderData.parent.physicalPosition,
+          currentTime,
           144,
           renderData.moon.name === 'Charon' &&
           plutoCharonPositions
