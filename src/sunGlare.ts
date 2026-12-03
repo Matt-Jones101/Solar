@@ -351,7 +351,9 @@ const GHOSTS: Array<[number, number, string, boolean]> = [
 export function updateSunGlare(
   sunPosition: Cartesian3,
   sunRadius: number,
-  occluders: GlareOccluder[]
+  occluders: GlareOccluder[],
+  // Extra fade from the caller, such as while time runs very fast.
+  fade = 1
 ) {
   const now =
     performance.now()
@@ -469,7 +471,7 @@ export function updateSunGlare(
     )
 
   const intensity =
-    visibility * onScreen * nearFade * distanceFade
+    visibility * onScreen * nearFade * distanceFade * fade
 
   if (intensity < 0.005) {
     return

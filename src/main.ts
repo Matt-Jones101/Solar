@@ -6209,11 +6209,20 @@ function updateIconVisibility(
   sunBillboardState.suppressedByContext =
     localViewActive
 
+  // While night shading is faded out for fast time, the Sun and the Moon
+  // fade with it, so they don't flick about the sky.
+  const fastTimeAlpha =
+    1 - nightShadingHidden
+
+  sunBodyPrimitive.show =
+    nightShadingHidden < 0.5
+
   fadeIcon(
     sunBillboardColor,
     sunBillboardState,
     deltaSeconds,
-    getSunIconDistanceAlpha()
+    getSunIconDistanceAlpha() *
+      fastTimeAlpha
   )
 
   for (const renderData of planetRenderData) {
@@ -6271,10 +6280,21 @@ function updateIconVisibility(
             !parentState.suppressedByContext
       )
 
+    const isEarthMoon =
+      renderData.moon.name === 'Moon'
+
+    if (isEarthMoon) {
+      renderData.bodyPrimitive.show =
+        nightShadingHidden < 0.5
+    }
+
     fadeIcon(
       renderData.billboardColor,
       renderData.billboardState,
-      deltaSeconds
+      deltaSeconds,
+      isEarthMoon
+        ? fastTimeAlpha
+        : 1
     )
   }
 }
@@ -6737,7 +6757,8 @@ viewer.scene.postRender.addEventListener(() => {
   updateSunGlare(
     sunRenderPosition,
     sun_rad,
-    getGlareOccluders()
+    getGlareOccluders(),
+    1 - nightShadingHidden
   )
 })
 
