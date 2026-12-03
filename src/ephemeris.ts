@@ -171,6 +171,48 @@ export function getBodySpin(
   }
 }
 
+// Angle between the Moon's equator and the ecliptic.
+export const MOON_EQUATOR_INCLINATION_DEGREES = 1.5424
+
+// The Moon follows Cassini's laws: its spin axis, the ecliptic pole and its
+// orbit pole stay in one plane, with the ecliptic pole between the other two.
+// So the axis leans 1.54 deg from the ecliptic pole, directly away from the
+// orbit pole, and turns with the 18.6-year node cycle, keeping it 6.69 deg
+// from the orbit normal. Local X is the orbit's ascending node, which is also
+// where the equator crosses the ecliptic. Spinning by the angle travelled from
+// that node keeps the near side, local -X in our texture, facing Earth.
+export function getEarthMoonRotationMatrix(
+  moon: MoonData,
+  time: JulianDate
+): Matrix3 {
+  const frame =
+    Matrix3.multiply(
+      Matrix3.fromRotationZ(
+        getMoonNodeLongitude(
+          moon,
+          time
+        )
+      ),
+      Matrix3.fromRotationX(
+        -degToRad(
+          MOON_EQUATOR_INCLINATION_DEGREES
+        )
+      ),
+      new Matrix3()
+    )
+
+  return Matrix3.multiply(
+    frame,
+    Matrix3.fromRotationZ(
+      getMoonOrbitAngle(
+        moon,
+        time
+      )
+    ),
+    frame
+  )
+}
+
 export function getBodyRotationMatrix(
   name: string,
   time: JulianDate,
@@ -197,6 +239,21 @@ export function getBodyRotationMatrix(
       ),
       new Matrix3()
     )
+  }
+
+  if (name === 'Moon') {
+    const earthMoon =
+      moon ??
+      majorMoons.find(
+        candidate => candidate.name === 'Moon'
+      )
+
+    if (earthMoon) {
+      return getEarthMoonRotationMatrix(
+        earthMoon,
+        time
+      )
+    }
   }
 
   const spin =
