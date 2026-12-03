@@ -247,7 +247,7 @@ function getShell(
           new MaterialAppearance({
             closed: true,
             translucent: true,
-            flat: true,
+            flat: false,
             materialSupport: MaterialAppearance.MaterialSupport.TEXTURED,
             material,
           }),
@@ -301,6 +301,10 @@ function showSnapshot(
       outlineColor: Color.BLACK.withAlpha(0.8),
       outlineWidth: 3,
       style: LabelStyle.FILL_AND_OUTLINE,
+      // The far-side check in updateHistoricalBorders does the hiding. A
+      // depth test would also clip letters where the curved surface rises
+      // towards the camera across a long name.
+      disableDepthTestDistance: Number.POSITIVE_INFINITY,
       // Fade names out as Earth shrinks on screen.
       translucencyByDistance:
         new NearFarScalar(radius * 3, 1, radius * 9, 0),

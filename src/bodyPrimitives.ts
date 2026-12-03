@@ -31,6 +31,11 @@ import {
 export const litBodyPrimitives =
   new Map<Primitive, LitBodyPrimitive>()
 
+// The lit colour goes out through emission with diffuse and specular zeroed,
+// so Cesium's own Phong lighting (built for its globe's sun) adds nothing and
+// the appearance can use smooth per-vertex normals. With a flat appearance the
+// normals were per-triangle, which gave the day/night edge a jagged, blotchy
+// look.
 export const bodyDayNightMaterialSource = `
 uniform sampler2D image;
 uniform vec3 sunDirectionEC;
@@ -44,12 +49,16 @@ czm_material czm_getMaterial(czm_materialInput materialInput)
     normalize(materialInput.normalEC),
     normalize(sunDirectionEC)
   );
-  float daylight = smoothstep(-0.04, 0.08, solarFacing);
-  float illumination = mix(0.006, 1.0, daylight);
-  illumination = mix(illumination, 1.0, selfIlluminated);
-  material.diffuse = surface.rgb * illumination;
-  material.emission = surface.rgb * selfIlluminated;
+  // A soft twilight band about 15 degrees wide, then gentle Lambert-like
+  // shading so the lit side reads as round rather than flat.
+  float daylight = smoothstep(-0.12, 0.14, solarFacing);
+  float shading = 0.5 + 0.5 * sqrt(clamp(solarFacing, 0.0, 1.0));
+  // The night side stays faintly visible, slightly blue, like earthshine.
+  vec3 night = surface.rgb * vec3(0.11, 0.13, 0.18);
+  vec3 lit = mix(night, surface.rgb * shading, daylight);
+  material.diffuse = vec3(0.0);
   material.specular = 0.0;
+  material.emission = mix(lit, surface.rgb, selfIlluminated);
   material.alpha = surface.a;
   return material;
 }
@@ -145,7 +154,7 @@ export function createBodyPrimitive(
         new MaterialAppearance({
           closed: true,
           translucent: false,
-          flat: true,
+          flat: false,
           materialSupport:
             MaterialAppearance
               .MaterialSupport
