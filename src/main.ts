@@ -101,6 +101,7 @@ import {
   setBodyPrimitiveTexture,
 } from './bodyPrimitives'
 import './timeline'
+import './timelineMenu'
 import {
   type GlareOccluder,
   isSunGlareEnabled,
