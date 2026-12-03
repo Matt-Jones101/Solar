@@ -161,6 +161,19 @@ const FAST_TIME_HOLD_SECONDS = 0.4
 // How long the true time of day takes to ease back in afterwards.
 const STEADY_SPIN_RELEASE_SECONDS = 0.8
 
+// Faster than this, the seasons flick past in a second or two and the
+// day/night line swings about, so the night shading fades away until time
+// slows down again.
+const NIGHT_HIDE_SECONDS_PER_SECOND = 30 * 86_400
+const NIGHT_HIDE_HOLD_SECONDS = 0.6
+const NIGHT_FADE_OUT_SECONDS = 0.25
+const NIGHT_FADE_IN_SECONDS = 0.6
+
+let nightHideHoldSeconds = 0
+
+// 0 shows night shading as normal, 1 lights every body fully.
+let nightShadingHidden = 0
+
 let bodyFixedCameraEnabled = true
 
 let steadySpinEnabled = true
@@ -201,6 +214,24 @@ function updateFastTimeState() {
       ) *
       86_400 /
       realSeconds
+
+    nightHideHoldSeconds =
+      rate > NIGHT_HIDE_SECONDS_PER_SECOND
+        ? NIGHT_HIDE_HOLD_SECONDS
+        : nightHideHoldSeconds - realSeconds
+
+    nightShadingHidden =
+      nightHideHoldSeconds > 0
+        ? Math.min(
+            1,
+            nightShadingHidden +
+              realSeconds / NIGHT_FADE_OUT_SECONDS
+          )
+        : Math.max(
+            0,
+            nightShadingHidden -
+              realSeconds / NIGHT_FADE_IN_SECONDS
+          )
 
     if (rate > FAST_TIME_SECONDS_PER_SECOND) {
       fastTimeHoldSeconds =
@@ -340,6 +371,18 @@ let orbitFrameKey:
   | object
   | undefined
 
+// The stars are drawn at orbitFrame · starFieldOffset · J2000. Keeping the
+// offset fixed while the frame turns freezes them on screen; when the frame
+// is swapped for another body's, the offset absorbs the change so they don't
+// jump.
+const starFieldOffset =
+  Matrix3.clone(
+    Matrix3.IDENTITY
+  )
+
+const previousOrbitFrame =
+  new Matrix3()
+
 const orbitOverlayCanvas =
   document.createElement('canvas')
 
@@ -385,9 +428,16 @@ const skyBoxBaseUrl = buildModuleUrl(
   'Assets/Textures/SkyBox/tycho2t3_80'
 )
 
-const starFieldTransform = Matrix3.fromRotationX(
+const starFieldJ2000 = Matrix3.fromRotationX(
   -J2000_OBLIQUITY
 )
+
+// Turned each frame with the orbit camera's frame (see updateOrbitFrame), so
+// the stars stay frozen on screen however the clock moves.
+const starFieldTransform =
+  Matrix3.clone(
+    starFieldJ2000
+  )
 
 viewer.scene.primitives.add(
   new CubeMapPanorama({
@@ -483,6 +533,9 @@ function updateBodyDayNightMaterial(
   // updated vector so each frame receives the current sun direction.
   lighting.material.uniforms.sunDirectionEC =
     lighting.sunDirectionEC
+
+  lighting.material.uniforms.selfIlluminated =
+    nightShadingHidden
 }
 
 const sunBillboardColor =
@@ -5520,6 +5573,30 @@ function createBodyOrbitGap(
   )
 }
 
+// Close to a planet, its spacecraft's icons and orbits only get in the way.
+const SPACECRAFT_HIDE_RANGE_RADII = 8
+
+function isSpacecraftHiddenNearPlanet(
+  renderData: MoonRenderData
+): boolean {
+  if (
+    !renderData.moon.isSpacecraft ||
+    activeCameraTargetEntity !==
+      renderData.parent.entity
+  ) {
+    return false
+  }
+
+  return (
+    Cartesian3.distance(
+      viewer.camera.positionWC,
+      renderData.parent.currentPosition
+    ) <
+    renderData.parent.planet.radius *
+      SPACECRAFT_HIDE_RANGE_RADII
+  )
+}
+
 function shouldHideOrbitForBody(
   position: Cartesian3,
   radius: number,
@@ -5719,6 +5796,9 @@ function drawOrbitOverlay() {
 
   for (const renderData of moonRenderData) {
     if (
+      isSpacecraftHiddenNearPlanet(
+        renderData
+      ) ||
       shouldHideOrbitForBody(
         renderData.currentPosition,
         renderData.moon.radius,
@@ -6161,10 +6241,15 @@ function updateIconVisibility(
       renderData.parent.billboardState
 
     renderData.billboardState.suppressedByContext =
-      localViewActive
-        ? renderData.parent !== activePlanet
-        : parentState.visible &&
-          !parentState.suppressedByContext
+      isSpacecraftHiddenNearPlanet(
+        renderData
+      ) ||
+      (
+        localViewActive
+          ? renderData.parent !== activePlanet
+          : parentState.visible &&
+            !parentState.suppressedByContext
+      )
 
     fadeIcon(
       renderData.billboardColor,
@@ -6398,6 +6483,11 @@ function updateOrbitFrame() {
       ? getOrbitUnitVector()
       : undefined
 
+  Matrix3.clone(
+    orbitFrame,
+    previousOrbitFrame
+  )
+
   if (primitive) {
     Matrix4.getMatrix3(
       primitive.modelMatrix,
@@ -6426,7 +6516,36 @@ function updateOrbitFrame() {
     setOrbitAnglesFromUnitVector(
       worldUnit
     )
+
+    if (primitive) {
+      // offset' = frame'ᵀ · frame · offset keeps the stars where they are.
+      Matrix3.multiply(
+        Matrix3.multiply(
+          orbitFrameTranspose,
+          previousOrbitFrame,
+          trackedRotationScratch
+        ),
+        starFieldOffset,
+        starFieldOffset
+      )
+    } else {
+      // Camera fixed to the stars again: show them where they really are.
+      Matrix3.clone(
+        Matrix3.IDENTITY,
+        starFieldOffset
+      )
+    }
   }
+
+  Matrix3.multiply(
+    Matrix3.multiply(
+      orbitFrame,
+      starFieldOffset,
+      trackedRotationScratch
+    ),
+    starFieldJ2000,
+    starFieldTransform
+  )
 }
 
 
