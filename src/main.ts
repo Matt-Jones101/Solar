@@ -100,6 +100,26 @@ import {
   setBodyPrimitiveTexture,
 } from './bodyPrimitives'
 import './timeline'
+import {
+  julianDateFromJulianDay,
+  julianDayFromJulianDate,
+} from './calendar'
+import {
+  getEventJulianDay,
+  type HistoricalEvent,
+  loadHistoricalEvents,
+} from './historicalEvents'
+import {
+  latLonToLocal,
+  pickEarthAtViewCentre,
+  pingEvent,
+  resetEventClock,
+  setHistoricalEvents,
+  updateHistoricalEventMarkers,
+} from './eventMarkers'
+import {
+  createEventsDialog,
+} from './eventsDialog'
 
 const orbitOverlayCanvas =
   document.createElement('canvas')
@@ -5862,6 +5882,167 @@ function updateIconVisibility(
 }
 
 // --------------------------------------------------
+// HISTORICAL EVENTS
+// --------------------------------------------------
+
+// Camera moves wait for the next frame so Earth's position is current for
+// the (possibly new) clock time.
+let pendingEarthFocus:
+  | { latitude: number, longitude: number }
+  | undefined
+
+function focusEarthLocation(
+  latitude: number,
+  longitude: number
+) {
+  pendingEarthFocus = {
+    latitude,
+    longitude,
+  }
+}
+
+function applyPendingEarthFocus() {
+  if (
+    !pendingEarthFocus ||
+    !earthRenderData
+  ) {
+    return
+  }
+
+  const rotation =
+    getBodyRotationMatrix(
+      'Earth',
+      viewer.clock.currentTime
+    )
+
+  if (!rotation) {
+    return
+  }
+
+  const up =
+    Matrix3.multiplyByVector(
+      rotation,
+      latLonToLocal(
+        pendingEarthFocus.latitude,
+        pendingEarthFocus.longitude
+      ),
+      new Cartesian3()
+    )
+
+  pendingEarthFocus = undefined
+
+  const wholeEarthRange =
+    getWholeBodyCameraRange(
+      earthRenderData.planet.radius
+    )
+
+  // Keep a closer zoom if the camera is already on Earth.
+  const range =
+    activeCameraTargetEntity === earthRenderData.entity
+      ? Math.min(
+          orbitCamera.targetRange,
+          wholeEarthRange
+        )
+      : wholeEarthRange
+
+  frameBodyAtRange(
+    earthRenderData.entity,
+    range,
+    Cartesian3.negate(
+      up,
+      up
+    )
+  )
+}
+
+function goToHistoricalEvent(
+  event: HistoricalEvent
+) {
+  const julianDay =
+    getEventJulianDay(event)
+
+  viewer.clock.shouldAnimate =
+    false
+
+  viewer.clock.currentTime =
+    julianDateFromJulianDay(
+      julianDay
+    )
+
+  resetEventClock(
+    julianDay
+  )
+
+  pingEvent(
+    event
+  )
+
+  // Show half a year either side so the timeline is in the right era.
+  viewer.timeline?.zoomTo(
+    julianDateFromJulianDay(julianDay - 182),
+    julianDateFromJulianDay(julianDay + 183)
+  )
+
+  focusEarthLocation(
+    event.latitude,
+    event.longitude
+  )
+}
+
+const eventsDialog =
+  createEventsDialog({
+    goToEvent: goToHistoricalEvent,
+    focusLocation: focusEarthLocation,
+    getViewLocation: pickEarthAtViewCentre,
+  })
+
+loadHistoricalEvents()
+  .then((events) => {
+    setHistoricalEvents(
+      events
+    )
+
+    eventsDialog.refresh()
+  })
+  .catch((error) => {
+    console.error(
+      'Could not load historical events',
+      error
+    )
+  })
+
+function updateHistoricalEvents() {
+  if (!earthRenderData) {
+    return
+  }
+
+  const rotation =
+    getBodyRotationMatrix(
+      'Earth',
+      viewer.clock.currentTime
+    )
+
+  if (!rotation) {
+    return
+  }
+
+  updateHistoricalEventMarkers(
+    {
+      position:
+        earthRenderData.currentPosition,
+      rotation,
+      radius:
+        earthRenderData.planet.radius,
+    },
+    julianDayFromJulianDate(
+      viewer.clock.currentTime
+    ),
+    viewer.clock.shouldAnimate
+  )
+}
+
+
+// --------------------------------------------------
 // UPDATE EVERYTHING EACH FRAME
 // --------------------------------------------------
 
@@ -5967,11 +6148,15 @@ viewer.scene.preUpdate.addEventListener(() => {
   // CAMERA
   // --------------------------------------------------
 
+  applyPendingEarthFocus()
+
   updateOrbitCamera(
     deltaSeconds
   )
 
   updateEarthTextureTier()
+
+  updateHistoricalEvents()
 
 
   // --------------------------------------------------
