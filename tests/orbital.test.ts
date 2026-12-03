@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { Cartesian3, JulianDate, Matrix3 } from 'cesium'
 import { majorMoons, namedBodySpins, planets } from '../src/bodies'
 import { AU } from '../src/constants'
+import { calendarToJulianDay, julianDateFromJulianDay } from '../src/calendar'
 import {
   getBodyRotationMatrix,
   getMoonOrbitNormal,
@@ -91,6 +92,42 @@ describe('Earth', () => {
       Cartesian3.dot(sunInEquator, greenwich)
     ))
     expect(Math.abs(hourAngle)).toBeLessThan(5)
+  })
+})
+
+describe('Earth through history', () => {
+  // Sidereal time runs from the equinox of date, so without precession noon
+  // would drift by about an hour per thousand years away from J2000.
+  it.each([
+    [-9499, 3, 1],
+    [-1999, 6, 1],
+    [1066, 10, 14],
+    [2500, 12, 1],
+  ])('faces Greenwich to the Sun at 12:00 UTC in year %i', (year, month, day) => {
+    const time = julianDateFromJulianDay(calendarToJulianDay(year, month, day, 12))
+    const sun = unit(negate(getPlanetPosition(planet('Earth'), time)))
+    const rotation = rotationOf('Earth', time)
+    const pole = column(rotation, 2)
+    const greenwich = Matrix3.multiplyByVector(rotation, new Cartesian3(-1, 0, 0), new Cartesian3())
+    const sunInEquator = unit(Cartesian3.subtract(
+      sun,
+      Cartesian3.multiplyByScalar(pole, Cartesian3.dot(sun, pole), new Cartesian3()),
+      new Cartesian3()
+    ))
+    const hourAngle = deg(Math.atan2(
+      Cartesian3.dot(Cartesian3.cross(sunInEquator, greenwich, new Cartesian3()), pole),
+      Cartesian3.dot(sunInEquator, greenwich)
+    ))
+    expect(Math.abs(hourAngle)).toBeLessThan(6)
+  })
+
+  it('precesses the pole, so it leans sunward at the June solstice of 2000 BC', () => {
+    // The Julian calendar ran about 16 days ahead of the seasons by 2000 BC
+    // (year -1999), so the solstice fell near Julian 8 July.
+    const time = julianDateFromJulianDay(calendarToJulianDay(-1999, 7, 8, 12))
+    const sun = unit(negate(getPlanetPosition(planet('Earth'), time)))
+    const pole = column(rotationOf('Earth', time), 2)
+    expect(Cartesian3.dot(pole, sun)).toBeGreaterThan(0.39)
   })
 })
 

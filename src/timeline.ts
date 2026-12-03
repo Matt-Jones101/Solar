@@ -5,6 +5,14 @@ import {
 import {
   viewer,
 } from './viewer'
+import {
+  calendarDateFromJulianDate,
+  calendarToJulianDay,
+  formatYear,
+  julianDateFromJulianDay,
+  julianDayFromJulianDate,
+  julianDayToCalendar,
+} from './calendar'
 
 // --------------------------------------------------
 // TIME
@@ -111,8 +119,8 @@ export type TimelineInternals = {
 export const TIMELINE_MIN_SPAN_SECONDS = 60 * 60
 
 // Furthest allowed timeline zoom:
-// 1000 years.
-export const TIMELINE_MAX_SPAN_SECONDS = 1000 * 365 * 86_400
+// 12,000 years, enough to see all of recorded history at once.
+export const TIMELINE_MAX_SPAN_SECONDS = 12_000 * 365 * 86_400
 
 export const TIMELINE_MONTH_NAMES = [
   'Jan',
@@ -165,6 +173,8 @@ export const TIMELINE_TICK_LEVELS: TimelineTickLevel[] = [
   { unit: 'year', step: 25, approxSeconds: 25 * SECONDS_PER_YEAR },
   { unit: 'year', step: 50, approxSeconds: 50 * SECONDS_PER_YEAR },
   { unit: 'year', step: 100, approxSeconds: 100 * SECONDS_PER_YEAR },
+  { unit: 'year', step: 500, approxSeconds: 500 * SECONDS_PER_YEAR },
+  { unit: 'year', step: 1000, approxSeconds: 1000 * SECONDS_PER_YEAR },
 ]
 
 export function installTimelineTickLadder(
@@ -804,23 +814,25 @@ export function forEachTimelineTick(
   }
 }
 
+// Ticks and labels use the historians' calendar (Julian before 15 Oct 1582,
+// Gregorian after, with BC years) so they match the events dialog. JavaScript
+// Date can't be used: it is Gregorian only and misreads years 0-99.
 export function floorTimelineTick(
   time: JulianDate,
   level: TimelineTickLevel
 ): JulianDate {
-  const date =
-    JulianDate.toDate(
+  const julianDay =
+    julianDayFromJulianDate(
       time
     )
 
-  const year =
-    date.getUTCFullYear()
-
-  const month =
-    date.getUTCMonth()
-
   if (level.unit === 'year') {
-    return julianFromUtcParts(
+    const { year } =
+      julianDayToCalendar(
+        julianDay
+      )
+
+    return julianFromCalendarParts(
       Math.floor(
         year / level.step
       ) *
@@ -829,9 +841,14 @@ export function floorTimelineTick(
   }
 
   if (level.unit === 'month') {
+    const { year, month } =
+      julianDayToCalendar(
+        julianDay
+      )
+
     const monthIndex =
       year * 12 +
-      month
+      month - 1
 
     const flooredMonthIndex =
       Math.floor(
@@ -844,53 +861,40 @@ export function floorTimelineTick(
         flooredMonthIndex / 12
       )
 
-    const flooredMonth =
-      flooredMonthIndex -
-      flooredYear * 12
-
-    return julianFromUtcParts(
+    return julianFromCalendarParts(
       flooredYear,
-      flooredMonth
+      flooredMonthIndex -
+        flooredYear * 12 +
+        1
     )
   }
 
-  const intervalMs =
+  const intervalDays =
     (
       fixedTimelineSeconds(
         level
       ) ??
       level.approxSeconds
-    ) *
-    1000
+    ) /
+    SECONDS_PER_DAY
 
-  const mondayEpochMs =
-    Date.UTC(
-      1970,
-      0,
-      5
-    )
-
-  const baseMs =
+  // Weeks start on Monday 5 Jan 1970; everything else counts from midnight.
+  const baseDay =
     level.unit === 'day' &&
     level.step === 7
-      ? mondayEpochMs
-      : 0
+      ? 2_440_591.5
+      : 0.5
 
-  const flooredMs =
+  return julianDateFromJulianDay(
     Math.floor(
       (
-        date.getTime() -
-        baseMs
+        julianDay -
+        baseDay
       ) /
-      intervalMs
+      intervalDays
     ) *
-    intervalMs +
-    baseMs
-
-  return JulianDate.fromDate(
-    new Date(
-      flooredMs
-    )
+    intervalDays +
+    baseDay
   )
 }
 
@@ -898,67 +902,71 @@ export function addTimelineLevel(
   time: JulianDate,
   level: TimelineTickLevel
 ): JulianDate {
-  const date =
-    JulianDate.toDate(
-      time
-    )
+  if (
+    level.unit === 'year' ||
+    level.unit === 'month'
+  ) {
+    const date =
+      julianDayToCalendar(
+        julianDayFromJulianDate(
+          time
+        )
+      )
 
-  if (level.unit === 'year') {
-    date.setUTCFullYear(
-      date.getUTCFullYear() +
-      level.step
-    )
-  } else if (level.unit === 'month') {
-    date.setUTCMonth(
-      date.getUTCMonth() +
-      level.step
-    )
-  } else {
-    date.setTime(
-      date.getTime() +
+    const monthIndex =
+      date.year * 12 +
+      date.month - 1 +
       (
-        fixedTimelineSeconds(
-          level
-        ) ??
-        level.approxSeconds
-      ) *
-      1000
+        level.unit === 'year'
+          ? level.step * 12
+          : level.step
+      )
+
+    const year =
+      Math.floor(
+        monthIndex / 12
+      )
+
+    return julianFromCalendarParts(
+      year,
+      monthIndex -
+        year * 12 +
+        1,
+      date.day,
+      date.hour,
+      date.minute,
+      date.second
     )
   }
 
-  return JulianDate.fromDate(
-    date
+  return JulianDate.addSeconds(
+    time,
+    fixedTimelineSeconds(
+      level
+    ) ??
+    level.approxSeconds,
+    new JulianDate()
   )
 }
 
-export function julianFromUtcParts(
+// Month is 1-12 and the year is astronomical (1 BC is 0).
+export function julianFromCalendarParts(
   year: number,
-  month = 0,
+  month = 1,
   day = 1,
   hour = 0,
   minute = 0,
   second = 0
 ): JulianDate {
-  const date =
-    new Date(
-      0
+  return julianDateFromJulianDay(
+    calendarToJulianDay(
+      year,
+      month,
+      day,
+      hour,
+      minute,
+      second
     )
-
-  date.setUTCFullYear(
-    year,
-    month,
-    day
-  )
-
-  date.setUTCHours(
-    hour,
-    minute,
-    second,
-    0
-  )
-
-  return JulianDate.fromDate(
-    date
   )
 }
 
@@ -967,36 +975,38 @@ export function formatTimelineLabel(
   level: TimelineTickLevel
 ): string {
   const date =
-    JulianDate.toDate(
+    calendarDateFromJulianDate(
       time
     )
 
   const year =
-    date.getUTCFullYear().toString()
+    formatYear(
+      date.year
+    )
 
   const month =
     TIMELINE_MONTH_NAMES[
-      date.getUTCMonth()
+      date.month - 1
     ]
 
   const day =
     twoDigit(
-      date.getUTCDate()
+      date.day
     )
 
   const hour =
     twoDigit(
-      date.getUTCHours()
+      date.hour
     )
 
   const minute =
     twoDigit(
-      date.getUTCMinutes()
+      date.minute
     )
 
   const second =
     twoDigit(
-      date.getUTCSeconds()
+      date.second
     )
 
   if (level.unit === 'year') {
@@ -1095,4 +1105,33 @@ if (viewer.timeline) {
   // Force Cesium to rebuild its ticks after replacing
   // the tick builder and label formatter.
   timeline.zoomTo(timelineStart, timelineEnd)
+}
+
+// The clock readout uses the same calendar as the timeline, so ancient dates
+// show as Julian-calendar dates with BC years.
+if (viewer.animation) {
+  const animationViewModel =
+    viewer.animation.viewModel
+
+  animationViewModel.dateFormatter = (
+    date: JulianDate
+  ) => {
+    const calendarDate =
+      calendarDateFromJulianDate(
+        date
+      )
+
+    return `${calendarDate.day} ${TIMELINE_MONTH_NAMES[calendarDate.month - 1]} ${formatYear(calendarDate.year)}`
+  }
+
+  animationViewModel.timeFormatter = (
+    date: JulianDate
+  ) => {
+    const calendarDate =
+      calendarDateFromJulianDate(
+        date
+      )
+
+    return `${twoDigit(calendarDate.hour)}:${twoDigit(calendarDate.minute)}:${twoDigit(calendarDate.second)} UTC`
+  }
 }

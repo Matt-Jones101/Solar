@@ -69,6 +69,40 @@ export function getEarthGreenwichSiderealAngle(
   )
 }
 
+// General precession in longitude (IAU 2006), in radians. Earth's axis sweeps
+// round the ecliptic pole once every ~25,800 years, carrying the equinox
+// backwards along the ecliptic. Sidereal time is counted from the equinox of
+// date, so the Earth's frame has to precess with it; otherwise noon drifts
+// away from the Sun by about an hour every thousand years from J2000.
+export function getEarthPrecessionAngle(
+  time: JulianDate
+) {
+  const centuries =
+    getJulianCenturies(time)
+
+  const arcseconds =
+    5028.796195 * centuries +
+    1.1054348 * centuries * centuries
+
+  return degToRad(
+    arcseconds / 3600
+  )
+}
+
+// Earth's equator-and-equinox of date in scene coordinates: the J2000 frame
+// turned about the ecliptic pole so the equinox sits at longitude -p.
+export function getEarthEquatorOfDateFrame(
+  time: JulianDate
+): Matrix3 {
+  return Matrix3.multiply(
+    Matrix3.fromRotationZ(
+      -getEarthPrecessionAngle(time)
+    ),
+    ECLIPTIC_FROM_EQUATORIAL,
+    new Matrix3()
+  )
+}
+
 // The scene uses J2000 ecliptic coordinates. J2000 equatorial vectors map into
 // it by rotating -obliquity about the shared equinox (X) axis, which puts
 // Earth's north pole at ecliptic longitude 90 deg so it leans sunward in June.
@@ -282,7 +316,7 @@ export function getBodyRotationMatrix(
 
   const axialTilt =
     name === 'Earth'
-      ? ECLIPTIC_FROM_EQUATORIAL
+      ? getEarthEquatorOfDateFrame(time)
       : getBodyPoleFrame(spin)
 
   // EllipsoidGeometry maps the centre of an equirectangular texture (the
