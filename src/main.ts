@@ -5573,14 +5573,14 @@ function createBodyOrbitGap(
   )
 }
 
-// Close to a planet, its spacecraft's icons and orbits only get in the way.
-const SPACECRAFT_HIDE_RANGE_RADII = 8
+// Close to a planet, the icons and orbits of its moons and spacecraft only
+// get in the way.
+const MOON_HIDE_RANGE_RADII = 8
 
-function isSpacecraftHiddenNearPlanet(
+function isMoonHiddenNearPlanet(
   renderData: MoonRenderData
 ): boolean {
   if (
-    !renderData.moon.isSpacecraft ||
     activeCameraTargetEntity !==
       renderData.parent.entity
   ) {
@@ -5593,7 +5593,7 @@ function isSpacecraftHiddenNearPlanet(
       renderData.parent.currentPosition
     ) <
     renderData.parent.planet.radius *
-      SPACECRAFT_HIDE_RANGE_RADII
+      MOON_HIDE_RANGE_RADII
   )
 }
 
@@ -5796,7 +5796,7 @@ function drawOrbitOverlay() {
 
   for (const renderData of moonRenderData) {
     if (
-      isSpacecraftHiddenNearPlanet(
+      isMoonHiddenNearPlanet(
         renderData
       ) ||
       shouldHideOrbitForBody(
@@ -6241,7 +6241,7 @@ function updateIconVisibility(
       renderData.parent.billboardState
 
     renderData.billboardState.suppressedByContext =
-      isSpacecraftHiddenNearPlanet(
+      isMoonHiddenNearPlanet(
         renderData
       ) ||
       (
