@@ -138,17 +138,18 @@ import {
 // FAST TIME
 // --------------------------------------------------
 //
-// When time runs fast or is scrubbed, two things made the view chaotic:
-// the camera's yaw is fixed to the stars, so the Sun swung round the planet
-// as it moved along its orbit, and planets spun many times a second.
+// When time runs fast or is scrubbed, the view used to be chaotic: the
+// camera was fixed to the stars while the planet under it spun many times a
+// second.
 //
-// Sun-relative camera: while tracking a body, the yaw turns with the body's
-// heliocentric longitude, so the lit side stays where it is on screen.
+// Body-fixed camera: the orbit camera's yaw and pitch are measured in the
+// tracked body's own rotating frame, so the body stays perfectly still on
+// screen whatever the clock does. The Sun and stars move instead.
 //
 // Steady spin: above a threshold rate, planets are drawn at the same time of
-// day (whole rotations from when fast time began), like a strobe. Seasons
-// and orbital motion still show; the surface stops whirling. Normal spin
-// comes back shortly after time slows down or scrubbing stops.
+// day as when fast time began, like a strobe, so the day/night line holds
+// still too rather than flickering round. When time slows again the true
+// time of day eases back in.
 
 // Two hours of simulated time per real second.
 const FAST_TIME_SECONDS_PER_SECOND = 2 * 3600
@@ -157,7 +158,10 @@ const FAST_TIME_SECONDS_PER_SECOND = 2 * 3600
 // mouse moves while scrubbing don't flicker in and out of it.
 const FAST_TIME_HOLD_SECONDS = 0.4
 
-let sunRelativeCameraEnabled = true
+// How long the true time of day takes to ease back in afterwards.
+const STEADY_SPIN_RELEASE_SECONDS = 0.8
+
+let bodyFixedCameraEnabled = true
 
 let steadySpinEnabled = true
 
@@ -166,6 +170,9 @@ let steadySpinAnchorJulianDay:
   | undefined
 
 let fastTimeHoldSeconds = 0
+
+// 1 while holding the time of day, falling to 0 as the true one eases back.
+let steadySpinStrength = 0
 
 let lastFastTimeSample:
   | { julianDay: number, realTime: number }
@@ -199,15 +206,35 @@ function updateFastTimeState() {
       fastTimeHoldSeconds =
         FAST_TIME_HOLD_SECONDS
 
-      steadySpinAnchorJulianDay ??=
-        lastFastTimeSample.julianDay
-    } else {
+      if (steadySpinAnchorJulianDay === undefined) {
+        steadySpinAnchorJulianDay =
+          lastFastTimeSample.julianDay
+      } else if (steadySpinStrength < 1) {
+        // Back to fast time while easing out: re-anchor at the time of day
+        // Earth is showing now, so nothing jumps.
+        steadySpinAnchorJulianDay =
+          lastFastTimeSample.julianDay -
+          getSteadySpinOffsetDays(
+            lastFastTimeSample.julianDay,
+            1
+          )
+      }
+
+      steadySpinStrength = 1
+    } else if (steadySpinAnchorJulianDay !== undefined) {
       fastTimeHoldSeconds -=
         realSeconds
 
       if (fastTimeHoldSeconds <= 0) {
-        steadySpinAnchorJulianDay =
-          undefined
+        steadySpinStrength -=
+          realSeconds /
+          STEADY_SPIN_RELEASE_SECONDS
+
+        if (steadySpinStrength <= 0) {
+          steadySpinStrength = 0
+          steadySpinAnchorJulianDay =
+            undefined
+        }
       }
     }
   }
@@ -235,6 +262,32 @@ function getSteadySpinPeriodDays(
     : undefined
 }
 
+// How far back from the true time to draw a body so it shows the anchored
+// time of day, scaled down while the true time of day eases back in.
+function getSteadySpinOffsetDays(
+  julianDay: number,
+  period: number
+): number {
+  if (steadySpinAnchorJulianDay === undefined) {
+    return 0
+  }
+
+  const cycles =
+    (
+      julianDay -
+      steadySpinAnchorJulianDay
+    ) /
+    period
+
+  const ease =
+    steadySpinStrength *
+    steadySpinStrength *
+    (3 - 2 * steadySpinStrength)
+
+  // Nearest whole rotation, so easing out takes the short way round.
+  return (cycles - Math.round(cycles)) * period * ease
+}
+
 // The rotation to draw a body with: the true one, or during fast time the
 // one at the same point in its day as when fast time began.
 function getDisplayedBodyRotation(
@@ -257,29 +310,35 @@ function getDisplayedBodyRotation(
     )
   }
 
-  const cycles =
-    (
-      getJulianDay(time) -
-      steadySpinAnchorJulianDay
-    ) /
-    period
-
   // (JulianDate.addDays only moves whole days, so step in seconds.)
   return getBodyRotationMatrix(
     name,
     JulianDate.addSeconds(
       time,
-      -(cycles - Math.floor(cycles)) * period * 86_400,
+      -getSteadySpinOffsetDays(
+        getJulianDay(time),
+        period
+      ) * 86_400,
       new JulianDate()
     )
   )
 }
 
-let sunFollowTarget:
+// World-from-camera-frame rotation for the orbit camera: the tracked body's
+// drawn rotation, or the ecliptic frame when it has none.
+const orbitFrame =
+  Matrix3.clone(
+    Matrix3.IDENTITY
+  )
+
+const orbitFrameTranspose =
+  Matrix3.clone(
+    Matrix3.IDENTITY
+  )
+
+let orbitFrameKey:
   | object
   | undefined
-
-let sunFollowLongitude = 0
 
 const orbitOverlayCanvas =
   document.createElement('canvas')
@@ -2268,12 +2327,12 @@ createNumberControl(
 
 createCheckboxControl(
   cameraSection,
-  'Keep the Sun in place',
-  'Turn the camera with the tracked body as it moves round the Sun, so the day side stays put on screen when time runs fast or you scrub the timeline. Off keeps the camera fixed to the stars.',
+  'Turn with the tracked body',
+  'Turn the camera with the body you are tracking, so it stays perfectly still on screen while time runs or you scrub the timeline; the Sun and stars move instead. Off keeps the camera fixed to the stars.',
   () =>
-    sunRelativeCameraEnabled,
+    bodyFixedCameraEnabled,
   (value) => {
-    sunRelativeCameraEnabled =
+    bodyFixedCameraEnabled =
       value
   }
 )
@@ -2281,7 +2340,7 @@ createCheckboxControl(
 createCheckboxControl(
   cameraSection,
   'Steady spin in fast time',
-  'When time runs faster than about two hours a second, or while scrubbing, draw each planet at the same time of day so its surface stops whirling. Seasons and orbits still move.',
+  'When time runs faster than about two hours a second, or while scrubbing, hold each planet at the same time of day so the day/night line stays put. The true time of day eases back in when you stop.',
   () =>
     steadySpinEnabled,
   (value) => {
@@ -3624,12 +3683,23 @@ function getOrbitUnitVector(
       orbitCamera.pitch
     )
 
-  return result
+  return Matrix3.multiplyByVector(
+    orbitFrame,
+    result,
+    result
+  )
 }
 
 function setOrbitAnglesFromUnitVector(
-  unit: Cartesian3
+  worldUnit: Cartesian3
 ) {
+  const unit =
+    Matrix3.multiplyByVector(
+      orbitFrameTranspose,
+      worldUnit,
+      new Cartesian3()
+    )
+
   orbitCamera.yaw =
     Math.atan2(
       unit.y,
@@ -3649,6 +3719,9 @@ function setOrbitAnglesFromUnitVector(
       )
     )
 }
+
+const orbitUpScratch =
+  new Cartesian3()
 
 function applyOrbitCamera() {
   const entity =
@@ -3717,12 +3790,16 @@ function applyOrbitCamera() {
     camera.direction
   )
 
-  // Pitch never reaches the poles, so ecliptic north always gives a level
-  // right vector and the horizon never rolls.
+  // Pitch never reaches the frame's poles, so its north always gives a
+  // level right vector and the horizon never rolls.
   Cartesian3.normalize(
     Cartesian3.cross(
       camera.direction,
-      Cartesian3.UNIT_Z,
+      Matrix3.getColumn(
+        orbitFrame,
+        2,
+        orbitUpScratch
+      ),
       camera.right
     ),
     camera.right
@@ -4362,6 +4439,8 @@ function centreCameraOnBody(
   refreshEntityDisplayNow(
     viewer.clock.currentTime
   )
+
+  updateOrbitFrame()
 
   setOrbitAnglesFromUnitVector(
     Cartesian3.normalize(
@@ -6283,53 +6362,71 @@ function updateHistoricalEvents() {
 }
 
 
-// Turn the camera with the tracked body's heliocentric longitude, so the
-// Sun stays in the same direction on screen as time passes.
-function followSunDirection() {
+function getTrackedBodyPrimitive(
+  entity: Entity
+): Primitive | undefined {
+  if (entity === sunEntity) {
+    return sunBodyPrimitive
+  }
+
+  return (
+    planetRenderData.find(data => data.entity === entity) ??
+    moonRenderData.find(data => data.entity === entity)
+  )?.bodyPrimitive
+}
+
+const trackedRotationScratch =
+  new Matrix3()
+
+// Point the orbit camera's frame at the tracked body's current rotation, as
+// drawn this frame. Call after the bodies' transforms are updated. When the
+// target or the setting changes, the view direction is kept.
+function updateOrbitFrame() {
   const entity =
     activeCameraTargetEntity
 
-  const position =
-    entity
-      ? getEntityPhysicalPosition(
-          entity
-        )
+  const primitive =
+    bodyFixedCameraEnabled && entity
+      ? getTrackedBodyPrimitive(entity)
       : undefined
 
-  if (
-    !sunRelativeCameraEnabled ||
-    !entity ||
-    !position ||
-    Math.hypot(position.x, position.y) < 1
-  ) {
-    sunFollowTarget = undefined
-    return
-  }
+  const key =
+    primitive
 
-  const longitude =
-    Math.atan2(
-      position.y,
-      position.x
+  const worldUnit =
+    key !== orbitFrameKey
+      ? getOrbitUnitVector()
+      : undefined
+
+  if (primitive) {
+    Matrix4.getMatrix3(
+      primitive.modelMatrix,
+      trackedRotationScratch
     )
 
-  if (sunFollowTarget === entity) {
-    let delta =
-      longitude -
-      sunFollowLongitude
-
-    delta -=
-      Math.round(
-        delta / (Math.PI * 2)
-      ) *
-      Math.PI *
-      2
-
-    orbitCamera.yaw +=
-      delta
+    Matrix3.clone(
+      trackedRotationScratch,
+      orbitFrame
+    )
+  } else {
+    Matrix3.clone(
+      Matrix3.IDENTITY,
+      orbitFrame
+    )
   }
 
-  sunFollowTarget = entity
-  sunFollowLongitude = longitude
+  Matrix3.transpose(
+    orbitFrame,
+    orbitFrameTranspose
+  )
+
+  if (worldUnit) {
+    orbitFrameKey = key
+
+    setOrbitAnglesFromUnitVector(
+      worldUnit
+    )
+  }
 }
 
 
@@ -6441,7 +6538,7 @@ viewer.scene.preUpdate.addEventListener(() => {
   // CAMERA
   // --------------------------------------------------
 
-  followSunDirection()
+  updateOrbitFrame()
 
   applyPendingEarthFocus()
 
