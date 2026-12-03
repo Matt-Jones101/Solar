@@ -6956,21 +6956,6 @@ cameraController.update = () => {
   }
 }
 
-function isEntityMoon(
-  entity:
-    | Entity
-    | undefined
-) {
-  if (!entity) {
-    return false
-  }
-
-  return moonRenderData.some(
-    (renderData) =>
-      renderData.entity === entity
-  )
-}
-
 function cloneBodyTuningSettings(
   settings: BodyTuningSettings
 ): BodyTuningSettings {
@@ -9435,40 +9420,6 @@ function drawOrbitOverlay() {
 // BILLBOARD FADE
 // --------------------------------------------------
 
-function moveBillboardAlphaToward(
-  billboardColor: ConstantProperty,
-  state: BillboardState,
-  targetAlpha: number,
-  deltaSeconds: number,
-  fadeDuration: number
-) {
-  const alphaStep =
-    deltaSeconds /
-    fadeDuration
-
-  if (state.alpha < targetAlpha) {
-    state.alpha =
-      Math.min(
-        targetAlpha,
-        state.alpha + alphaStep
-      )
-  }
-
-  if (state.alpha > targetAlpha) {
-    state.alpha =
-      Math.max(
-        targetAlpha,
-        state.alpha - alphaStep
-      )
-  }
-
-  billboardColor.setValue(
-    Color.WHITE.withAlpha(
-      state.alpha
-    )
-  )
-}
-
 function getPixelDiameter(
   position: Cartesian3,
   radius: number
@@ -9572,15 +9523,86 @@ function updateEarthTextureTier() {
   viewer.scene.requestRender()
 }
 
-function updateBillboardFade(
+// --------------------------------------------------
+// ICON VISIBILITY
+// --------------------------------------------------
+//
+// One pass per frame owns every icon. It first decides each icon's target
+// from this frame's state only, then fades each icon once. Decisions never
+// read another icon's half-faded alpha, and every cut-off has a lower level
+// for switching back, so small camera movements near a threshold cannot make
+// icons flicker or pop.
+
+const ICON_FADE_IN_SECONDS = 0.2
+const ICON_FADE_OUT_SECONDS = 0.3
+
+// Local view starts at localViewPixelDiameter and only ends once the target
+// shrinks below this fraction of it.
+const LOCAL_VIEW_EXIT_RATIO = 0.8
+
+let localViewActive = false
+
+function isTrackedBodyLocalView() {
+  return localViewActive
+}
+
+function updateLocalViewState() {
+  const trackedEntity =
+    activeCameraTargetEntity
+
+  const position =
+    trackedEntity
+      ? getEntityRenderPosition(
+          trackedEntity
+        )
+      : undefined
+
+  const radius =
+    trackedEntity
+      ? getEntityRadius(
+          trackedEntity
+        )
+      : undefined
+
+  if (
+    !trackedEntity ||
+    !position ||
+    !radius
+  ) {
+    localViewActive = false
+
+    return
+  }
+
+  const threshold =
+    (
+      getBodyTuningForEntity(
+        trackedEntity
+      ) ??
+      bodyTuningSettings.planet
+    ).localViewPixelDiameter
+
+  const pixelDiameter =
+    getPixelDiameter(
+      position,
+      radius
+    )
+
+  localViewActive =
+    localViewActive
+      ? pixelDiameter >=
+        threshold * LOCAL_VIEW_EXIT_RATIO
+      : pixelDiameter >= threshold
+}
+
+// Size rule: an icon stands in for a body until the body itself is big enough
+// to see. It hides at fadeOut pixels and only returns below fadeIn pixels.
+function updateIconSizeState(
+  state: BillboardState,
   position: Cartesian3,
   radius: number,
-  billboardColor: ConstantProperty,
-  state: BillboardState,
-  deltaSeconds: number,
-  fadeOutThreshold: number = 16,
-  fadeInThreshold: number = 15.5,
-  fadeDuration: number = 0.4
+  fadeOutThreshold: number,
+  fadeInThreshold: number
 ) {
   const pixelDiameter =
     getPixelDiameter(
@@ -9588,174 +9610,66 @@ function updateBillboardFade(
       radius
     )
 
-  const wasSuppressedByContext =
-    state.suppressedByContext
-  const wasVisible =
-    state.visible
-
-  state.suppressedByContext =
-    false
-
   state.pixelDiameter =
     pixelDiameter
-
-
-  // --------------------------------------------------
-  // HYSTERESIS
-  // --------------------------------------------------
 
   if (
     state.visible &&
     pixelDiameter >= fadeOutThreshold
   ) {
     state.visible = false
-  }
-
-  if (
+  } else if (
     !state.visible &&
     pixelDiameter <= fadeInThreshold
   ) {
     state.visible = true
   }
 
-  // --------------------------------------------------
-  // FIXED-TIME FADE
-  // --------------------------------------------------
-
-  const targetAlpha =
-    state.visible
-      ? 1
-      : 0
-
   state.hiddenBySize =
     !state.visible
-
-  // Local-view suppression never changes size visibility. Once the camera has
-  // left that view, restore an eligible icon in this frame rather than leaving
-  // it at a nearly-invisible intermediate alpha during the return zoom.
-  if (
-    state.visible &&
-    !isTrackedBodyLocalView() &&
-    (wasSuppressedByContext ||
-      !wasVisible)
-  ) {
-    state.alpha = 1
-    billboardColor.setValue(
-      Color.WHITE.withAlpha(1)
-    )
-
-    return
-  }
-
-  moveBillboardAlphaToward(
-    billboardColor,
-    state,
-    targetAlpha,
-    deltaSeconds,
-    fadeDuration
-  )
 }
 
-function updateMoonBillboardFade(
-  position: Cartesian3,
-  radius: number,
+function fadeIcon(
   billboardColor: ConstantProperty,
   state: BillboardState,
-  parentBillboardState: BillboardState,
-  parentIconSuppressed: boolean,
-  settings: BodyTuningSettings,
-  deltaSeconds: number
+  deltaSeconds: number,
+  alphaScale: number = 1
 ) {
-  if (
-    !parentIconSuppressed &&
-    !parentBillboardState
-      .suppressedByContext &&
-    !parentBillboardState
-      .hiddenBySize &&
-    parentBillboardState.alpha > 0.05
-  ) {
-    state.visible = false
-    state.hiddenBySize = false
-    state.suppressedByContext = true
-    state.pixelDiameter =
-      getPixelDiameter(
-        position,
-        radius
-      )
+  const show =
+    state.visible &&
+    !state.suppressedByContext
 
-    moveBillboardAlphaToward(
-      billboardColor,
-      state,
-      0,
-      deltaSeconds,
-      0.25
+  state.alpha =
+    show
+      ? Math.min(
+          1,
+          state.alpha +
+            deltaSeconds /
+              ICON_FADE_IN_SECONDS
+        )
+      : Math.max(
+          0,
+          state.alpha -
+            deltaSeconds /
+              ICON_FADE_OUT_SECONDS
+        )
+
+  billboardColor.setValue(
+    Color.WHITE.withAlpha(
+      state.alpha *
+        alphaScale
     )
-
-    return
-  }
-
-  updateBillboardFade(
-    position,
-    radius,
-    billboardColor,
-    state,
-    deltaSeconds,
-    settings.iconFadeOutPixelDiameter,
-    settings.iconFadeInPixelDiameter,
-    0.25
   )
 }
 
-function updateSunFlare(
-  settings: BodyTuningSettings,
-  deltaSeconds: number
-) {
-  const cameraToSun =
-    Cartesian3.subtract(
-      viewer.camera.positionWC,
-      sunRenderPosition,
-      new Cartesian3()
-    )
-
-  if (Cartesian3.magnitude(cameraToSun) >= 1) {
-    Cartesian3.normalize(
-      cameraToSun,
-      cameraToSun
-    )
-
-    Cartesian3.multiplyByScalar(
-      cameraToSun,
-      sun_rad * 1.002,
-      cameraToSun
-    )
-
-    Cartesian3.add(
-      sunRenderPosition,
-      cameraToSun,
-      sunFlareRenderPosition
-    )
-
-    sunFlarePositionProperty.setValue(
-      sunFlareRenderPosition
-    )
-  }
-
-  updateBillboardFade(
-    sunRenderPosition,
-    sun_rad,
-    sunBillboardColor,
-    sunBillboardState,
-    deltaSeconds,
-    settings.iconFadeOutPixelDiameter,
-    settings.iconFadeInPixelDiameter
-  )
-
+function getSunIconDistanceAlpha() {
   const distanceInAu =
     Cartesian3.distance(
       viewer.camera.positionWC,
       sunRenderPosition
     ) / AU
-  const distanceAlpha = Math.max(
+
+  return Math.max(
     0.18,
     Math.min(
       1,
@@ -9765,136 +9679,140 @@ function updateSunFlare(
         )
     )
   )
-
-  sunBillboardColor.setValue(
-    Color.WHITE.withAlpha(
-      sunBillboardState.alpha *
-        distanceAlpha
-    )
-  )
 }
 
-function isTrackedBodyLocalView() {
-  const trackedEntity =
-    activeCameraTargetEntity
-
-  if (!trackedEntity) {
-    return false
-  }
-
-  const position =
-    getEntityRenderPosition(
-      trackedEntity
+function updateSunFlarePosition() {
+  const cameraToSun =
+    Cartesian3.subtract(
+      viewer.camera.positionWC,
+      sunRenderPosition,
+      new Cartesian3()
     )
 
-  const radius =
-    getEntityRadius(
-      trackedEntity
-    )
-
-  if (
-    !position ||
-    !radius
-  ) {
-    return false
-  }
-
-  return (
-    getPixelDiameter(
-      position,
-      radius
-    ) >=
-    (
-      getBodyTuningForEntity(
-        trackedEntity
-      ) ??
-      bodyTuningSettings.planet
-    ).localViewPixelDiameter
-  )
-}
-
-function hideBillboardForLocalBodyView(
-  billboardColor: ConstantProperty,
-  state: BillboardState,
-  deltaSeconds: number
-) {
-  state.suppressedByContext =
-    true
-
-  moveBillboardAlphaToward(
-    billboardColor,
-    state,
-    0,
-    deltaSeconds,
-    0.2
-  )
-}
-
-function hideAllBillboardsForLocalBodyView(
-  deltaSeconds: number
-) {
-  if (!isTrackedBodyLocalView()) {
+  if (Cartesian3.magnitude(cameraToSun) < 1) {
     return
   }
 
-  hideBillboardForLocalBodyView(
+  Cartesian3.normalize(
+    cameraToSun,
+    cameraToSun
+  )
+
+  Cartesian3.multiplyByScalar(
+    cameraToSun,
+    sun_rad * 1.002,
+    cameraToSun
+  )
+
+  Cartesian3.add(
+    sunRenderPosition,
+    cameraToSun,
+    sunFlareRenderPosition
+  )
+
+  sunFlarePositionProperty.setValue(
+    sunFlareRenderPosition
+  )
+}
+
+function updateIconVisibility(
+  deltaSeconds: number
+) {
+  updateLocalViewState()
+
+  // In local view every planet icon and the Sun's icon step aside. Moons of
+  // a targeted planet stay available; when the Sun, a moon or a spacecraft is
+  // the target, every moon icon steps aside too.
+  const activePlanet =
+    localViewActive
+      ? planetRenderData.find(
+          (renderData) =>
+            renderData.entity ===
+            activeCameraTargetEntity
+        )
+      : undefined
+
+  const sunSettings =
+    getBodyTuningSettings(
+      'Sun',
+      'sun'
+    )
+
+  updateIconSizeState(
+    sunBillboardState,
+    sunRenderPosition,
+    sun_rad,
+    sunSettings.iconFadeOutPixelDiameter,
+    sunSettings.iconFadeInPixelDiameter
+  )
+
+  sunBillboardState.suppressedByContext =
+    localViewActive
+
+  fadeIcon(
     sunBillboardColor,
     sunBillboardState,
-    deltaSeconds
+    deltaSeconds,
+    getSunIconDistanceAlpha()
   )
 
   for (const renderData of planetRenderData) {
-    hideBillboardForLocalBodyView(
+    const settings =
+      getPlanetTuning(
+        renderData
+      )
+
+    updateIconSizeState(
+      renderData.billboardState,
+      renderData.currentPosition,
+      renderData.planet.radius,
+      settings.iconFadeOutPixelDiameter,
+      settings.iconFadeInPixelDiameter
+    )
+
+    renderData.billboardState.suppressedByContext =
+      localViewActive
+
+    fadeIcon(
       renderData.billboardColor,
       renderData.billboardState,
       deltaSeconds
     )
   }
 
-  const activePlanet =
-    planetRenderData.find(
-      (renderData) =>
-        renderData.entity ===
-        activeCameraTargetEntity
-    )
-
-  if (activePlanet) {
-    for (const renderData of moonRenderData) {
-      if (
-        renderData.parent ===
-        activePlanet
-      ) {
-        continue
-      }
-
-      hideBillboardForLocalBodyView(
-        renderData.billboardColor,
-        renderData.billboardState,
-        deltaSeconds
-      )
-    }
-
-    return
-  }
-
-  if (
-    activeCameraTargetEntity !== sunEntity &&
-    !isEntityMoon(
-      activeCameraTargetEntity
-    )
-  ) {
-    return
-  }
-
+  // Planets are decided above, so moons read their parent's decision for
+  // this frame. Outside local view a moon icon waits until its parent's icon
+  // has stepped aside, which hands the system over from one icon to many.
   for (const renderData of moonRenderData) {
-    hideBillboardForLocalBodyView(
+    const settings =
+      getMoonTuning(
+        renderData
+      )
+
+    updateIconSizeState(
+      renderData.billboardState,
+      renderData.currentPosition,
+      renderData.moon.radius,
+      settings.iconFadeOutPixelDiameter,
+      settings.iconFadeInPixelDiameter
+    )
+
+    const parentState =
+      renderData.parent.billboardState
+
+    renderData.billboardState.suppressedByContext =
+      localViewActive
+        ? renderData.parent !== activePlanet
+        : parentState.visible &&
+          !parentState.suppressedByContext
+
+    fadeIcon(
       renderData.billboardColor,
       renderData.billboardState,
       deltaSeconds
     )
   }
 }
-
 
 // --------------------------------------------------
 // UPDATE EVERYTHING EACH FRAME
@@ -10010,71 +9928,12 @@ viewer.scene.preUpdate.addEventListener(() => {
 
 
   // --------------------------------------------------
-  // SUN
+  // ICONS
   // --------------------------------------------------
 
-  const sunSettings =
-    getBodyTuningSettings(
-      'Sun',
-      'sun'
-    )
+  updateSunFlarePosition()
 
-  updateSunFlare(
-    sunSettings,
-    deltaSeconds
-  )
-
-
-  // --------------------------------------------------
-  // PLANETS
-  // --------------------------------------------------
-
-  for (const renderData of planetRenderData) {
-    const planetSettings =
-      getPlanetTuning(
-        renderData
-      )
-
-    updateBillboardFade(
-      renderData.currentPosition,
-      renderData.planet.radius,
-      renderData.billboardColor,
-      renderData.billboardState,
-      deltaSeconds,
-      planetSettings.iconFadeOutPixelDiameter,
-      planetSettings.iconFadeInPixelDiameter
-    )
-  }
-
-  const parentIconsSuppressed =
-    isTrackedBodyLocalView()
-
-
-  // --------------------------------------------------
-  // MOONS
-  // --------------------------------------------------
-
-  for (const renderData of moonRenderData) {
-    updateMoonBillboardFade(
-      renderData.currentPosition,
-      renderData.moon.radius,
-      renderData.billboardColor,
-      renderData.billboardState,
-      renderData.parent.billboardState,
-      parentIconsSuppressed,
-      getMoonTuning(
-        renderData
-      ),
-      deltaSeconds
-    )
-  }
-
-
-  // --------------------------------------------------
-  // LOCAL BODY VIEW
-  // --------------------------------------------------
-
-  hideAllBillboardsForLocalBodyView(
+  updateIconVisibility(
     deltaSeconds
   )
 })
