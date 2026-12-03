@@ -102,6 +102,12 @@ import {
 } from './bodyPrimitives'
 import './timeline'
 import {
+  type GlareOccluder,
+  isSunGlareEnabled,
+  setSunGlareEnabled,
+  updateSunGlare,
+} from './sunGlare'
+import {
   julianDateFromJulianDay,
   julianDayFromJulianDate,
   julianDayToCalendar,
@@ -2387,6 +2393,19 @@ createCheckboxControl(
   (value) => {
     bodyFixedCameraEnabled =
       value
+  }
+)
+
+createCheckboxControl(
+  cameraSection,
+  'Sun glare',
+  'Draw the Sun with a camera-lens glare: bloom, starburst and lens ghosts. It fades when a planet or moon covers the Sun.',
+  () =>
+    isSunGlareEnabled(),
+  (value) => {
+    setSunGlareEnabled(
+      value
+    )
   }
 )
 
@@ -6689,6 +6708,37 @@ viewer.scene.preUpdate.addEventListener(() => {
 viewer.scene.postRender.addEventListener(
   drawOrbitOverlay
 )
+
+// Planets and moons that can pass in front of the Sun.
+function getGlareOccluders(): GlareOccluder[] {
+  const occluders: GlareOccluder[] = []
+
+  for (const renderData of planetRenderData) {
+    occluders.push({
+      position: renderData.currentPosition,
+      radius: renderData.planet.radius,
+    })
+  }
+
+  for (const renderData of moonRenderData) {
+    if (!renderData.moon.isSpacecraft) {
+      occluders.push({
+        position: renderData.currentPosition,
+        radius: renderData.moon.radius,
+      })
+    }
+  }
+
+  return occluders
+}
+
+viewer.scene.postRender.addEventListener(() => {
+  updateSunGlare(
+    sunRenderPosition,
+    sun_rad,
+    getGlareOccluders()
+  )
+})
 
 
 // --------------------------------------------------

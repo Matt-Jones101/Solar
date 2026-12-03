@@ -471,3 +471,13 @@ body:has(.solar-events-panel:not([hidden])) .solar-event-toasts {
 .solar-borders-badge[hidden] {
   display: none;
 }
+
+/* Sun glare, drawn over the scene but under the panels. */
+.solar-sun-glare {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  z-index: 2;
+  pointer-events: none;
+}
