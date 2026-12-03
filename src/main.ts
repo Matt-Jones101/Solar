@@ -1,5 +1,6 @@
 import {
   ArcType,
+  BoundingSphere,
   BoxGeometry,
   buildModuleUrl,
   Cartesian2,
@@ -10,11 +11,10 @@ import {
   ConstantPositionProperty,
   ConstantProperty,
   CubeMapPanorama,
-  Ellipsoid,
   EllipsoidGeometry,
   Entity,
   GeometryInstance,
-  HeadingPitchRange,
+  IntersectionTests,
   JulianDate,
   Material,
   MaterialAppearance,
@@ -23,6 +23,8 @@ import {
   NearFarScalar,
   PerInstanceColorAppearance,
   Primitive,
+  Quaternion,
+  Ray,
   SceneTransforms,
   ScreenSpaceEventType,
   Viewer,
@@ -48,26 +50,13 @@ const viewer = new Viewer('cesiumContainer', {
 
 // Allow Solar-System-scale viewing distances.
 viewer.camera.frustum.far = 100_000_000_000_000
-viewer.camera.constrainedAxis =
-  Cartesian3.clone(
-    Cartesian3.UNIT_Z
-  )
 
-type SolarCameraController =
-  typeof viewer.scene.screenSpaceCameraController & {
-    update: () => void
-    _ellipsoid?: Ellipsoid
-    _minimumCollisionTerrainHeight?: number
-    _minimumPickingTerrainDistanceWithInertia?: number
-    _minimumPickingTerrainHeight?: number
-    _minimumTrackBallHeight?: number
-    _minimumZoomRate?: number
-    _maximumZoomRate?: number
-    _globe?: unknown
-  }
-
-const cameraController =
-  viewer.scene.screenSpaceCameraController as SolarCameraController
+// Cesium's ScreenSpaceCameraController is built around one Earth-centred
+// globe: rotate, tilt and zoom all work from geodetic normals and heights
+// above its ellipsoid. This scene orbits many bodies of every size, so the
+// app drives the camera itself (see ORBIT CAMERA) and Cesium only renders.
+viewer.scene.screenSpaceCameraController.enableInputs =
+  false
 
 
 // --------------------------------------------------
@@ -88,47 +77,13 @@ if (viewer.scene.moon) {
 if (viewer.scene.skyBox) {
   viewer.scene.skyBox.show = false
 }
-cameraController.enableCollisionDetection = false
 const creditContainer =
   viewer.cesiumWidget.creditContainer as HTMLElement
 
 creditContainer.style.display =
   'none'
 
-// Cesium's default maximum zoom rate is roughly the
-// Sun-Pluto distance. That is sensible for Earth scenes,
-// but it feels artificially slow when viewing the whole
-// Solar System from far outside Neptune and Pluto.
-cameraController._maximumZoomRate = 100_000_000_000_000
-
-const DEFAULT_CAMERA_ZOOM_FACTOR =
-  cameraController.zoomFactor
-
-const DEFAULT_MINIMUM_ZOOM_DISTANCE =
-  cameraController.minimumZoomDistance
-
-const DEFAULT_MINIMUM_ZOOM_RATE = 20
-
-const DEFAULT_CONTROLLER_ELLIPSOID =
-  cameraController._ellipsoid
-
-const DEFAULT_MINIMUM_PICKING_TERRAIN_HEIGHT =
-  cameraController.minimumPickingTerrainHeight
-
-const DEFAULT_MINIMUM_PICKING_TERRAIN_DISTANCE_WITH_INERTIA =
-  cameraController.minimumPickingTerrainDistanceWithInertia
-
-const DEFAULT_MINIMUM_COLLISION_TERRAIN_HEIGHT =
-  cameraController.minimumCollisionTerrainHeight
-
-const DEFAULT_MINIMUM_TRACK_BALL_HEIGHT =
-  cameraController.minimumTrackBallHeight
-
-const TRACKED_BODY_ZOOM_FACTOR = 8
-
 const SURFACE_ZOOM_LIMIT_MULTIPLIER = 1.55
-
-const CONSTRAINED_AXIS_CLOSEUP_RANGE_MULTIPLIER = 0
 
 const CURSOR_ZOOM_START_ALTITUDE_MULTIPLIER =
   0.35
@@ -1294,9 +1249,7 @@ type BodyTuningSettings = {
   orbitGapMinRadius: number
   orbitGapMaxRadius: number
   orbitGapPadding: number
-  spacecraftControlRadius: number
-  spacecraftMinimumZoomRate: number
-  spacecraftZoomFactor: number
+  spacecraftMinimumRange: number
 }
 
 type OrbitTuningSettings = {
@@ -1310,10 +1263,12 @@ type OrbitTuningSettings = {
 }
 
 type CameraTuningSettings = {
-  constrainedAxisCloseupRangeMultiplier: number
   surfaceZoomLimitMultiplier: number
-  trackedBodyZoomFactor: number
+  zoomStepFraction: number
+  orbitDegreesPerPixel: number
   cursorZoomStartAltitudeMultiplier: number
+  flyToEnabled: boolean
+  flyToSeconds: number
 }
 
 function getDerivedIconFadeInPixelDiameter(
@@ -1369,9 +1324,7 @@ const DEFAULT_BODY_TUNING_SETTINGS:
       orbitGapMinRadius: 2,
       orbitGapMaxRadius: 74,
       orbitGapPadding: 5,
-      spacecraftControlRadius: 0.05,
-      spacecraftMinimumZoomRate: 150,
-      spacecraftZoomFactor: 100,
+      spacecraftMinimumRange: 30,
     },
 
     planet: {
@@ -1386,9 +1339,7 @@ const DEFAULT_BODY_TUNING_SETTINGS:
       orbitGapMinRadius: 2,
       orbitGapMaxRadius: 46,
       orbitGapPadding: 5,
-      spacecraftControlRadius: 0.05,
-      spacecraftMinimumZoomRate: 150,
-      spacecraftZoomFactor: 100,
+      spacecraftMinimumRange: 30,
     },
 
     moon: {
@@ -1403,9 +1354,7 @@ const DEFAULT_BODY_TUNING_SETTINGS:
       orbitGapMinRadius: 3,
       orbitGapMaxRadius: 14,
       orbitGapPadding: 4,
-      spacecraftControlRadius: 0.05,
-      spacecraftMinimumZoomRate: 150,
-      spacecraftZoomFactor: 100,
+      spacecraftMinimumRange: 30,
     },
 
     spacecraft: {
@@ -1420,11 +1369,7 @@ const DEFAULT_BODY_TUNING_SETTINGS:
       orbitGapMinRadius: 3,
       orbitGapMaxRadius: 18,
       orbitGapPadding: 4,
-      // Spacecraft use their own point-like camera reference. Their visual
-      // model dimensions must not influence Cesium's close-range controls.
-      spacecraftControlRadius: 0.05,
-      spacecraftMinimumZoomRate: 150,
-      spacecraftZoomFactor: 100,
+      spacecraftMinimumRange: 30,
     },
   }
 
@@ -1474,14 +1419,16 @@ const orbitTuningSettings:
 
 const DEFAULT_CAMERA_TUNING_SETTINGS:
   CameraTuningSettings = {
-  constrainedAxisCloseupRangeMultiplier:
-    CONSTRAINED_AXIS_CLOSEUP_RANGE_MULTIPLIER,
-
   surfaceZoomLimitMultiplier:
     SURFACE_ZOOM_LIMIT_MULTIPLIER,
 
-  trackedBodyZoomFactor:
-    TRACKED_BODY_ZOOM_FACTOR,
+  zoomStepFraction: 0.25,
+
+  orbitDegreesPerPixel: 0.25,
+
+  flyToEnabled: true,
+
+  flyToSeconds: 2.5,
 
   cursorZoomStartAltitudeMultiplier:
     CURSOR_ZOOM_START_ALTITUDE_MULTIPLIER,
@@ -5936,57 +5883,17 @@ spacecraftCameraSection.hidden =
 
 createNumberControl(
   spacecraftCameraSection,
-  'Control radius m',
-  'Point-like virtual radius used only by Cesium camera controls. It does not resize the spacecraft model. Keeping this tiny stops the controller treating the model span as a planetary surface.',
-  0.001,
-  10,
-  0.001,
-  () =>
-    getActiveBodySettings()
-      .spacecraftControlRadius,
-  (value) => {
-    getMutableActiveBodySettings()
-      .spacecraftControlRadius =
-      value
-  },
-  {
-    clamp: false,
-  }
-)
-
-createNumberControl(
-  spacecraftCameraSection,
-  'Minimum zoom rate',
-  'Smallest camera movement Cesium may apply for each zoom input while this spacecraft is targeted. Raise it if close-range zoom begins to feel sticky.',
-  1,
-  10_000,
-  1,
-  () =>
-    getActiveBodySettings()
-      .spacecraftMinimumZoomRate,
-  (value) => {
-    getMutableActiveBodySettings()
-      .spacecraftMinimumZoomRate =
-      value
-  },
-  {
-    clamp: false,
-  }
-)
-
-createNumberControl(
-  spacecraftCameraSection,
-  'Zoom factor',
-  'Base multiplier for wheel and pinch zoom while this spacecraft is targeted. It is independent of the global body camera setting.',
-  0,
+  'Closest range m',
+  'Closest distance the camera may come to this spacecraft, measured from its centre. Zoom slows smoothly as it approaches this range.',
+  0.1,
   500,
-  1,
+  0.1,
   () =>
     getActiveBodySettings()
-      .spacecraftZoomFactor,
+      .spacecraftMinimumRange,
   (value) => {
     getMutableActiveBodySettings()
-      .spacecraftZoomFactor =
+      .spacecraftMinimumRange =
       value
   },
   {
@@ -6173,26 +6080,6 @@ const cameraSection =
 
 createNumberControl(
   cameraSection,
-  'Axis close-up x radius',
-  'Controls when the camera may stop orbiting around the body\'s orbital-plane axis. Set 0 to keep that axis locked at every range; a positive value releases the lock inside this many body radii. This is not a zoom limit.',
-  0,
-  30,
-  0.25,
-  () =>
-    cameraTuningSettings
-      .constrainedAxisCloseupRangeMultiplier,
-  (value) => {
-    cameraTuningSettings
-      .constrainedAxisCloseupRangeMultiplier =
-      value
-  },
-  {
-    clamp: false,
-  }
-)
-
-createNumberControl(
-  cameraSection,
   'Surface zoom x radius',
   'Closest radial camera distance from the active body centre. 1 touches the surface; the default 1.55 stops at 0.55 body radii above it. Values below 1 permit close-up views inside the rendered sphere. The number box accepts any value; the slider is only a convenient range.',
   0,
@@ -6213,17 +6100,37 @@ createNumberControl(
 
 createNumberControl(
   cameraSection,
-  'Tracked zoom factor',
-  'Multiplies each wheel or pinch zoom step while a body is centred. Cesium scales each step by the remaining distance to the surface limit, so higher values stay responsive nearer that limit; this cannot move through the limit set above.',
-  0,
-  20,
-  0.25,
+  'Zoom step',
+  'Fraction of the remaining height above the surface limit that one wheel notch moves. The same step works at every scale, from spacecraft to the outer planets.',
+  0.02,
+  1,
+  0.01,
   () =>
     cameraTuningSettings
-      .trackedBodyZoomFactor,
+      .zoomStepFraction,
   (value) => {
     cameraTuningSettings
-      .trackedBodyZoomFactor =
+      .zoomStepFraction =
+      value
+  },
+  {
+    clamp: false,
+  }
+)
+
+createNumberControl(
+  cameraSection,
+  'Orbit speed deg/px',
+  'Degrees the camera swings around the target for each pixel of drag.',
+  0.02,
+  1,
+  0.01,
+  () =>
+    cameraTuningSettings
+      .orbitDegreesPerPixel,
+  (value) => {
+    cameraTuningSettings
+      .orbitDegreesPerPixel =
       value
   },
   {
@@ -6244,6 +6151,40 @@ createNumberControl(
   (value) => {
     cameraTuningSettings
       .cursorZoomStartAltitudeMultiplier =
+      value
+  },
+  {
+    clamp: false,
+  }
+)
+
+createCheckboxControl(
+  cameraSection,
+  'Fly to new target',
+  'Animate the camera from the current body to the new one when you double-click a body. Off switches instantly and keeps the current distance.',
+  () =>
+    cameraTuningSettings
+      .flyToEnabled,
+  (value) => {
+    cameraTuningSettings
+      .flyToEnabled =
+      value
+  }
+)
+
+createNumberControl(
+  cameraSection,
+  'Fly-to seconds',
+  'How long a fly-to takes.',
+  0.25,
+  8,
+  0.25,
+  () =>
+    cameraTuningSettings
+      .flyToSeconds,
+  (value) => {
+    cameraTuningSettings
+      .flyToSeconds =
       value
   },
   {
@@ -6734,39 +6675,8 @@ viewer.selectedEntityChanged.addEventListener(
   }
 )
 
-let cameraCentrePosition =
-  Cartesian3.clone(
-    sun_pos
-  )
-
 let redirectingNativeTracking =
   false
-
-let activeControllerEllipsoid:
-  | Ellipsoid
-  | undefined
-
-let activeControllerEllipsoidRadius =
-  Number.NaN
-
-function getEntityPosition(
-  entity: Entity,
-  result: Cartesian3 = new Cartesian3()
-) {
-  const physicalPosition =
-    getEntityPhysicalPosition(
-      entity
-    )
-
-  if (!physicalPosition) {
-    return undefined
-  }
-
-  return toRenderPosition(
-    physicalPosition,
-    result
-  )
-}
 
 function getEntityPhysicalPosition(
   entity: Entity
@@ -6856,119 +6766,6 @@ function getEntityRadius(
   }
 
   return undefined
-}
-
-function shouldUseCursorAnchoredZoom() {
-  if (!activeCameraTargetEntity) {
-    return false
-  }
-
-  const position =
-    getEntityRenderPosition(
-      activeCameraTargetEntity
-    )
-  const radius =
-    getEntityRadius(
-      activeCameraTargetEntity
-    )
-
-  if (!position || !radius) {
-    return false
-  }
-
-  const altitude =
-    Cartesian3.distance(
-      viewer.camera.positionWC,
-      position
-    ) - radius
-
-  return (
-    altitude <=
-    radius *
-      cameraTuningSettings
-        .cursorZoomStartAltitudeMultiplier
-  )
-}
-
-// Cesium derives cursor-anchored zoom from whether its hidden WGS84 globe
-// considers the camera underground. Solar bodies each use a separate local
-// frame, so substitute an explicit per-body altitude threshold only while the
-// camera controller processes input, then restore the scene's normal state.
-const nativeCameraControllerUpdate =
-  cameraController.update.bind(
-    cameraController
-  )
-
-cameraController.update = () => {
-  const scene = viewer.scene as typeof viewer.scene & {
-    _cameraUnderground: boolean
-  }
-  const cursorAnchoredZoom =
-    shouldUseCursorAnchoredZoom()
-  const nativeCameraUnderground =
-    scene._cameraUnderground
-  const nativeControllerGlobe =
-    Object.getOwnPropertyDescriptor(
-      cameraController,
-      '_globe'
-    )
-  const suppressControllerGlobe =
-    Boolean(activeCameraTargetEntity) &&
-    !cursorAnchoredZoom &&
-    Boolean(nativeControllerGlobe)
-
-  if (activeCameraTargetEntity) {
-    scene._cameraUnderground =
-      cursorAnchoredZoom
-
-    // Cesium enables pointer-follow zoom whenever its controller can pick a
-    // globe. Block the controller's per-frame globe assignment above the
-    // local threshold so it takes the centred camera.zoomIn path instead.
-    if (suppressControllerGlobe) {
-      Object.defineProperty(
-        cameraController,
-        '_globe',
-        {
-          configurable: true,
-          get: () => undefined,
-          set: () => undefined,
-        }
-      )
-    }
-  }
-
-  try {
-    nativeCameraControllerUpdate()
-  } finally {
-    if (
-      suppressControllerGlobe &&
-      nativeControllerGlobe
-    ) {
-      Object.defineProperty(
-        cameraController,
-        '_globe',
-        nativeControllerGlobe
-      )
-    }
-
-    scene._cameraUnderground =
-      nativeCameraUnderground
-  }
-}
-
-function isEntityMoon(
-  entity:
-    | Entity
-    | undefined
-) {
-  if (!entity) {
-    return false
-  }
-
-  return moonRenderData.some(
-    (renderData) =>
-      renderData.entity === entity
-  )
 }
 
 function cloneBodyTuningSettings(
@@ -7543,121 +7340,62 @@ function refreshEntityDisplayNow(
   viewer.scene.requestRender()
 }
 
-function getCameraConstraintAxisWorld(
-  _entity:
-    | Entity
-    | undefined
-): Cartesian3 {
-  // This scene uses the J2000 ecliptic plane as its common solar-system
-  // reference. Keeping one axis prevents the camera frame from changing when
-  // moving between planets, moons, and spacecraft.
-  return Cartesian3.UNIT_Z
+// --------------------------------------------------
+// ORBIT CAMERA
+// --------------------------------------------------
+//
+// The camera orbits the targeted body at a yaw, pitch and range. Yaw turns
+// about ecliptic north and pitch stops short of the poles, so the view never
+// rolls or flips, whatever the body's own tilt or where it is in its orbit.
+// Zoom moves a fixed fraction of the height above the closest allowed range,
+// so one wheel notch feels the same next to the ISS as outside Neptune.
+
+const MAXIMUM_CAMERA_RANGE = AU * 2_000
+
+const MAXIMUM_CAMERA_PITCH = degToRad(88)
+
+const ZOOM_SMOOTHING_PER_SECOND = 12
+
+const WHEEL_PIXELS_PER_ZOOM_STEP = 100
+
+const DRAG_PIXELS_PER_ZOOM_STEP = 40
+
+// Zoom steps act on the height above the closest range plus this fraction of
+// that range, so the camera eases onto the limit and leaves it again at a
+// useful pace instead of crawling.
+const ZOOM_HEIGHT_OFFSET_RATIO = 0.2
+
+const orbitCamera = {
+  yaw: 0,
+  pitch: 0,
+  range: AU,
+  targetRange: AU,
 }
 
-function getPerpendicularUnitVector(
-  direction: Cartesian3,
-  candidates: Cartesian3[]
-) {
-  const normalisedDirection =
-    Cartesian3.normalize(
-      direction,
-      new Cartesian3()
-    )
-
-  for (const candidate of candidates) {
-    const directionComponent =
-      Cartesian3.multiplyByScalar(
-        normalisedDirection,
-        Cartesian3.dot(
-          candidate,
-          normalisedDirection
-        ),
-        new Cartesian3()
-      )
-
-    const perpendicular =
-      Cartesian3.subtract(
-        candidate,
-        directionComponent,
-        new Cartesian3()
-      )
-
-    if (Cartesian3.magnitude(perpendicular) >= 1e-7) {
-      return Cartesian3.normalize(
-        perpendicular,
-        perpendicular
-      )
-    }
-  }
-
-  // This can only be reached for an invalid camera direction, but it keeps
-  // the camera frame finite rather than letting a zero cross-product spread.
-  return Cartesian3.clone(Cartesian3.UNIT_Y)
+// A fly-to slides the orbit centre from the previous body to the new one
+// while easing the range from where the camera was to a framing distance.
+// Mid-flight the range swells towards the distance between the two bodies,
+// so long trips pull back to show both ends.
+type CameraFlight = {
+  startOffset: Cartesian3
+  startRange: number
+  peakRange: number
+  startTime: number
+  durationSeconds: number
 }
 
-function getConstraintAlignedUp(
-  directionWC: Cartesian3,
-  constraintAxisWC: Cartesian3,
-  fallbackUpWC: Cartesian3
-) {
-  return getPerpendicularUnitVector(
-    directionWC,
-    [
-      constraintAxisWC,
-      fallbackUpWC,
-      Cartesian3.UNIT_Z,
-      Cartesian3.UNIT_Y,
-      Cartesian3.UNIT_X,
-    ]
-  )
-}
+let cameraFlight:
+  | CameraFlight
+  | undefined
 
-function updateCameraConstraintAxis(
-  entity:
-    | Entity
-    | undefined =
-      activeCameraTargetEntity
-) {
-  const radius =
-    entity
-      ? getEntityRadius(
-          entity
-        )
-      : undefined
+const flightCentreScratch =
+  new Cartesian3()
 
-  if (
-    entity &&
-    radius &&
-    cameraTuningSettings
-      .constrainedAxisCloseupRangeMultiplier > 0 &&
-    Cartesian3.magnitude(
-      viewer.camera.position
-    ) <=
-      radius *
-        cameraTuningSettings
-          .constrainedAxisCloseupRangeMultiplier
-  ) {
-    viewer.camera.constrainedAxis =
-      undefined
+const orbitUnitScratch =
+  new Cartesian3()
 
-    return
-  }
-
-  const localAxis =
-    Matrix4.multiplyByPointAsVector(
-      viewer.camera.inverseTransform,
-      getCameraConstraintAxisWorld(
-        entity
-      ),
-      new Cartesian3()
-    )
-
-  viewer.camera.constrainedAxis =
-    Cartesian3.normalize(
-      localAxis,
-      localAxis
-    )
-}
+const orbitOffsetScratch =
+  new Cartesian3()
 
 function isEntitySpacecraft(
   entity:
@@ -7675,380 +7413,790 @@ function isEntitySpacecraft(
   )
 }
 
-function updateCameraControllerEllipsoid(
-  radius:
-    | number
-    | undefined
+function getMinimumCameraRange(
+  entity: Entity
 ) {
-  if (!radius) {
-    if (DEFAULT_CONTROLLER_ELLIPSOID) {
-      cameraController._ellipsoid =
-        DEFAULT_CONTROLLER_ELLIPSOID
-    }
-
-    cameraController.minimumPickingTerrainHeight =
-      DEFAULT_MINIMUM_PICKING_TERRAIN_HEIGHT
-
-    cameraController._minimumPickingTerrainHeight =
-      DEFAULT_MINIMUM_PICKING_TERRAIN_HEIGHT
-
-    cameraController.minimumPickingTerrainDistanceWithInertia =
-      DEFAULT_MINIMUM_PICKING_TERRAIN_DISTANCE_WITH_INERTIA
-
-    cameraController._minimumPickingTerrainDistanceWithInertia =
-      DEFAULT_MINIMUM_PICKING_TERRAIN_DISTANCE_WITH_INERTIA
-
-    cameraController.minimumCollisionTerrainHeight =
-      DEFAULT_MINIMUM_COLLISION_TERRAIN_HEIGHT
-
-    cameraController._minimumCollisionTerrainHeight =
-      DEFAULT_MINIMUM_COLLISION_TERRAIN_HEIGHT
-
-    cameraController.minimumTrackBallHeight =
-      DEFAULT_MINIMUM_TRACK_BALL_HEIGHT
-
-    cameraController._minimumTrackBallHeight =
-      DEFAULT_MINIMUM_TRACK_BALL_HEIGHT
-
-    activeControllerEllipsoidRadius =
-      Number.NaN
-
-    activeControllerEllipsoid =
-      undefined
-
-    return
-  }
-
   if (
-    radius !==
-    activeControllerEllipsoidRadius
-  ) {
-    activeControllerEllipsoid =
-      new Ellipsoid(
-        radius,
-        radius,
-        radius
-      )
-
-    activeControllerEllipsoidRadius =
-      radius
-  }
-
-  cameraController._ellipsoid =
-    activeControllerEllipsoid
-
-  const minimumPickingTerrainHeight =
-    0
-
-  const minimumPickingTerrainDistanceWithInertia =
-    0
-
-  const minimumCollisionTerrainHeight =
-    0
-
-  const minimumTrackBallHeight =
-    0
-
-  cameraController.minimumPickingTerrainHeight =
-    minimumPickingTerrainHeight
-
-  cameraController._minimumPickingTerrainHeight =
-    minimumPickingTerrainHeight
-
-  cameraController.minimumPickingTerrainDistanceWithInertia =
-    minimumPickingTerrainDistanceWithInertia
-
-  cameraController._minimumPickingTerrainDistanceWithInertia =
-    minimumPickingTerrainDistanceWithInertia
-
-  cameraController.minimumCollisionTerrainHeight =
-    minimumCollisionTerrainHeight
-
-  cameraController._minimumCollisionTerrainHeight =
-    minimumCollisionTerrainHeight
-
-  cameraController.minimumTrackBallHeight =
-    minimumTrackBallHeight
-
-  cameraController._minimumTrackBallHeight =
-    minimumTrackBallHeight
-}
-
-function updateCameraZoomRate() {
-  if (!activeCameraTargetEntity) {
-    updateCameraControllerEllipsoid(
-      undefined
+    isEntitySpacecraft(
+      entity
     )
-
-    cameraController.zoomFactor =
-      DEFAULT_CAMERA_ZOOM_FACTOR
-
-    cameraController._minimumZoomRate =
-      DEFAULT_MINIMUM_ZOOM_RATE
-
-    cameraController.minimumZoomDistance =
-      DEFAULT_MINIMUM_ZOOM_DISTANCE
-
-    cameraController.enableCollisionDetection =
-      false
-    cameraController._maximumZoomRate =
-      100_000_000_000_000
-
-    return
+  ) {
+    return Math.max(
+      0.1,
+      (
+        getBodyTuningForEntity(
+          entity
+        ) ??
+        bodyTuningSettings.spacecraft
+      ).spacecraftMinimumRange
+    )
   }
 
   const radius =
     getEntityRadius(
-      activeCameraTargetEntity
-    )
+      entity
+    ) ?? 1
 
-  if (!radius) {
-    return
-  }
-
-  if (
-    isEntitySpacecraft(
-      activeCameraTargetEntity
-    )
-  ) {
-    const settings =
-      getBodyTuningForEntity(
-        activeCameraTargetEntity
-      ) ??
-      bodyTuningSettings.spacecraft
-
-    // Spacecraft are rendered at their physical scale, but their camera is
-    // deliberately point-like. Coupling Cesium's controller ellipsoid to a
-    // 20-100 m model creates an artificial surface and causes close-range
-    // rotation and zoom to stall.
-    updateCameraControllerEllipsoid(
-      Math.max(
-        0.001,
-        settings.spacecraftControlRadius
-      )
-    )
-
-    cameraController.zoomFactor =
-      settings.spacecraftZoomFactor
-    cameraController.minimumZoomDistance =
-      0
-    cameraController.enableCollisionDetection =
-      false
-    cameraController._minimumZoomRate =
-      Math.max(
-        1,
-        settings.spacecraftMinimumZoomRate
-      )
-    cameraController._maximumZoomRate =
-      100_000_000
-
-    return
-  }
-
-  updateCameraControllerEllipsoid(
-    radius
-  )
-
-  cameraController.zoomFactor =
-    cameraTuningSettings
-      .trackedBodyZoomFactor
-
-  cameraController.minimumZoomDistance =
+  return Math.max(
+    radius * 0.01,
     radius *
-      (
-        cameraTuningSettings
-          .surfaceZoomLimitMultiplier -
-        1
-      )
+      cameraTuningSettings
+        .surfaceZoomLimitMultiplier
+  )
+}
 
-  // Cesium only applies minimumZoomDistance as a hard stop when collision
-  // handling is enabled. The custom ellipsoid above supplies that collision
-  // surface without showing Cesium's normal Earth globe.
-  cameraController.enableCollisionDetection =
-    true
-  cameraController._minimumZoomRate =
+function clampCameraRange(
+  range: number,
+  entity: Entity
+) {
+  return Math.min(
+    MAXIMUM_CAMERA_RANGE,
     Math.max(
-      DEFAULT_MINIMUM_ZOOM_RATE,
-      Math.min(
-        radius * 0.5,
-        1_000_000
+      getMinimumCameraRange(
+        entity
+      ),
+      range
+    )
+  )
+}
+
+function clampCameraPitch(
+  pitch: number
+) {
+  return Math.max(
+    -MAXIMUM_CAMERA_PITCH,
+    Math.min(
+      MAXIMUM_CAMERA_PITCH,
+      pitch
+    )
+  )
+}
+
+// Unit vector from the target towards the camera.
+function getOrbitUnitVector(
+  result: Cartesian3 = new Cartesian3()
+) {
+  const cosPitch =
+    Math.cos(
+      orbitCamera.pitch
+    )
+
+  result.x =
+    cosPitch *
+    Math.cos(
+      orbitCamera.yaw
+    )
+  result.y =
+    cosPitch *
+    Math.sin(
+      orbitCamera.yaw
+    )
+  result.z =
+    Math.sin(
+      orbitCamera.pitch
+    )
+
+  return result
+}
+
+function setOrbitAnglesFromUnitVector(
+  unit: Cartesian3
+) {
+  orbitCamera.yaw =
+    Math.atan2(
+      unit.y,
+      unit.x
+    )
+
+  orbitCamera.pitch =
+    clampCameraPitch(
+      Math.asin(
+        Math.max(
+          -1,
+          Math.min(
+            1,
+            unit.z
+          )
+        )
       )
     )
-
-  cameraController._maximumZoomRate =
-    100_000_000_000_000
 }
 
-function normaliseCameraAxes() {
-  Cartesian3.normalize(
-    viewer.camera.direction,
-    viewer.camera.direction
-  )
+function applyOrbitCamera() {
+  const entity =
+    activeCameraTargetEntity
 
-  Cartesian3.clone(
-    getPerpendicularUnitVector(
-      viewer.camera.direction,
-      [
-        viewer.camera.up,
-        Cartesian3.UNIT_Z,
-        Cartesian3.UNIT_Y,
-        Cartesian3.UNIT_X,
-      ]
-    ),
-    viewer.camera.up
-  )
-
-  Cartesian3.cross(
-    viewer.camera.direction,
-    viewer.camera.up,
-    viewer.camera.right
-  )
-
-  Cartesian3.normalize(
-    viewer.camera.right,
-    viewer.camera.right
-  )
-
-  Cartesian3.cross(
-    viewer.camera.right,
-    viewer.camera.direction,
-    viewer.camera.up
-  )
-
-  Cartesian3.normalize(
-    viewer.camera.up,
-    viewer.camera.up
-  )
-}
-
-function setCameraWorldStateForCentre(
-  centre: Cartesian3,
-  positionWC: Cartesian3,
-  directionWC: Cartesian3,
-  upWC: Cartesian3
-) {
-  const transform =
-    Matrix4.fromTranslation(
-      centre,
-      new Matrix4()
-    )
-
-  const inverseTransform =
-    Matrix4.inverseTransformation(
-      transform,
-      new Matrix4()
-    )
-
-  viewer.camera.lookAtTransform(
-    transform
-  )
-
-  Matrix4.multiplyByPoint(
-    inverseTransform,
-    positionWC,
-    viewer.camera.position
-  )
-
-  Matrix4.multiplyByPointAsVector(
-    inverseTransform,
-    directionWC,
-    viewer.camera.direction
-  )
-
-  Matrix4.multiplyByPointAsVector(
-    inverseTransform,
-    upWC,
-    viewer.camera.up
-  )
-
-  normaliseCameraAxes()
-}
-
-function setCameraCentrePreservingLocalState(
-  centre: Cartesian3
-) {
-  const localPosition =
-    Cartesian3.clone(
-      viewer.camera.position
-    )
-
-  const localDirection =
-    Cartesian3.clone(
-      viewer.camera.direction
-    )
-
-  const localUp =
-    Cartesian3.clone(
-      viewer.camera.up
-    )
-
-  const transform =
-    Matrix4.fromTranslation(
-      centre,
-      new Matrix4()
-    )
-
-  viewer.camera.lookAtTransform(
-    transform
-  )
-
-  Cartesian3.clone(
-    localPosition,
-    viewer.camera.position
-  )
-
-  Cartesian3.clone(
-    localDirection,
-    viewer.camera.direction
-  )
-
-  Cartesian3.clone(
-    localUp,
-    viewer.camera.up
-  )
-
-  normaliseCameraAxes()
-}
-
-function updateCameraCentre() {
-  if (!activeCameraTargetEntity) {
+  if (!entity) {
     return
   }
 
-  const position =
-    getEntityPosition(
-      activeCameraTargetEntity
+  const bodyPosition =
+    getEntityRenderPosition(
+      entity
     )
 
-  if (!position) {
+  if (!bodyPosition) {
+    return
+  }
+
+  const target =
+    cameraFlight
+      ? Cartesian3.add(
+          bodyPosition,
+          Cartesian3.multiplyByScalar(
+            cameraFlight.startOffset,
+            1 -
+              getFlightProgress(
+                cameraFlight
+              ),
+            flightCentreScratch
+          ),
+          flightCentreScratch
+        )
+      : bodyPosition
+
+  const camera =
+    viewer.camera
+
+  if (
+    !Matrix4.equals(
+      camera.transform,
+      Matrix4.IDENTITY
+    )
+  ) {
+    camera.lookAtTransform(
+      Matrix4.IDENTITY
+    )
+  }
+
+  const unit =
+    getOrbitUnitVector(
+      orbitUnitScratch
+    )
+
+  Cartesian3.add(
+    target,
+    Cartesian3.multiplyByScalar(
+      unit,
+      orbitCamera.range,
+      orbitOffsetScratch
+    ),
+    camera.position
+  )
+
+  Cartesian3.negate(
+    unit,
+    camera.direction
+  )
+
+  // Pitch never reaches the poles, so ecliptic north always gives a level
+  // right vector and the horizon never rolls.
+  Cartesian3.normalize(
+    Cartesian3.cross(
+      camera.direction,
+      Cartesian3.UNIT_Z,
+      camera.right
+    ),
+    camera.right
+  )
+
+  Cartesian3.normalize(
+    Cartesian3.cross(
+      camera.right,
+      camera.direction,
+      camera.up
+    ),
+    camera.up
+  )
+}
+
+function easeInOut(
+  t: number
+) {
+  return t < 0.5
+    ? 4 * t * t * t
+    : 1 - Math.pow(-2 * t + 2, 3) / 2
+}
+
+function getFlightLinearTime(
+  flight: CameraFlight
+) {
+  return Math.min(
+    1,
+    (
+      performance.now() -
+      flight.startTime
+    ) /
+      1000 /
+      Math.max(
+        0.05,
+        flight.durationSeconds
+      )
+  )
+}
+
+function getFlightProgress(
+  flight: CameraFlight
+) {
+  return easeInOut(
+    getFlightLinearTime(
+      flight
+    )
+  )
+}
+
+function updateCameraFlight(
+  flight: CameraFlight
+) {
+  const linear =
+    getFlightLinearTime(
+      flight
+    )
+
+  const progress =
+    easeInOut(
+      linear
+    )
+
+  // Range follows a log-space path from start to the (live) end range, with
+  // a sine-shaped lift towards the peak in the middle of the trip.
+  const startLog =
+    Math.log(
+      flight.startRange
+    )
+  const endLog =
+    Math.log(
+      orbitCamera.targetRange
+    )
+  const baseLog =
+    startLog +
+    (
+      endLog -
+      startLog
+    ) *
+      progress
+  const lift =
+    Math.max(
+      0,
+      Math.log(
+        flight.peakRange
+      ) -
+        Math.max(
+          startLog,
+          endLog
+        )
+    ) *
+    Math.sin(
+      Math.PI *
+        progress
+    )
+
+  orbitCamera.range =
+    Math.exp(
+      baseLog +
+        lift
+    )
+
+  if (linear >= 1) {
+    cameraFlight = undefined
+    orbitCamera.range =
+      orbitCamera.targetRange
+  }
+}
+
+function updateOrbitCamera(
+  deltaSeconds: number
+) {
+  const entity =
+    activeCameraTargetEntity
+
+  if (!entity) {
+    return
+  }
+
+  const minimum =
+    getMinimumCameraRange(
+      entity
+    )
+
+  orbitCamera.targetRange =
+    clampCameraRange(
+      orbitCamera.targetRange,
+      entity
+    )
+
+  if (cameraFlight) {
+    updateCameraFlight(
+      cameraFlight
+    )
+
+    applyOrbitCamera()
+
+    return
+  }
+
+  // Ease the height above the closest range in log space, so a zoom across
+  // AU and a zoom across metres take the same time.
+  const floor =
+    minimum *
+    1e-4
+
+  const height =
+    Math.max(
+      orbitCamera.range - minimum,
+      floor
+    )
+
+  const targetHeight =
+    Math.max(
+      orbitCamera.targetRange - minimum,
+      floor
+    )
+
+  const blend =
+    1 -
+    Math.exp(
+      -ZOOM_SMOOTHING_PER_SECOND *
+        deltaSeconds
+    )
+
+  const nextHeight =
+    Math.exp(
+      Math.log(height) +
+        (
+          Math.log(targetHeight) -
+          Math.log(height)
+        ) *
+          blend
+    )
+
+  orbitCamera.range =
+    Math.abs(
+      nextHeight -
+      targetHeight
+    ) <=
+    targetHeight * 0.001
+      ? orbitCamera.targetRange
+      : minimum + nextHeight
+
+  applyOrbitCamera()
+}
+
+function orbitCameraBy(
+  deltaX: number,
+  deltaY: number
+) {
+  const radiansPerPixel =
+    degToRad(
+      cameraTuningSettings
+        .orbitDegreesPerPixel
+    )
+
+  // Grab-and-drag: dragging right swings the camera left around the body,
+  // so the surface follows the pointer.
+  orbitCamera.yaw -=
+    deltaX *
+    radiansPerPixel
+
+  orbitCamera.pitch =
+    clampCameraPitch(
+      orbitCamera.pitch +
+        deltaY *
+          radiansPerPixel
+    )
+
+  applyOrbitCamera()
+}
+
+// Close to the surface, zooming in also turns the camera towards the point
+// under the pointer, by the same fraction as the zoom step.
+function turnCameraTowardsPointer(
+  entity: Entity,
+  screenPosition: Cartesian2,
+  fraction: number
+) {
+  const target =
+    getEntityRenderPosition(
+      entity
+    )
+
+  const radius =
+    getEntityRadius(
+      entity
+    )
+
+  if (
+    !target ||
+    !radius ||
+    fraction <= 0
+  ) {
     return
   }
 
   if (
-    Cartesian3.distance(
-      position,
-      cameraCentrePosition
-    ) < 1
+    orbitCamera.range - radius >
+    radius *
+      cameraTuningSettings
+        .cursorZoomStartAltitudeMultiplier
   ) {
-    updateCameraConstraintAxis()
-
     return
   }
 
-  setCameraCentrePreservingLocalState(
-    position
-  )
-
-  cameraCentrePosition =
-    Cartesian3.clone(
-      position,
-      cameraCentrePosition
+  const ray =
+    viewer.camera.getPickRay(
+      screenPosition
     )
 
-  // The camera reference frame changes above, so resolve the axis after the
-  // change rather than briefly applying it in the previous frame.
-  updateCameraConstraintAxis()
+  if (!ray) {
+    return
+  }
+
+  const hit =
+    IntersectionTests.raySphere(
+      ray,
+      new BoundingSphere(
+        target,
+        radius
+      )
+    )
+
+  if (!hit) {
+    return
+  }
+
+  const pointUnit =
+    Cartesian3.normalize(
+      Cartesian3.subtract(
+        Ray.getPoint(
+          ray,
+          hit.start
+        ),
+        target,
+        new Cartesian3()
+      ),
+      new Cartesian3()
+    )
+
+  const current =
+    getOrbitUnitVector()
+
+  const angle =
+    Cartesian3.angleBetween(
+      current,
+      pointUnit
+    )
+
+  if (angle < 1e-9) {
+    return
+  }
+
+  const axis =
+    Cartesian3.normalize(
+      Cartesian3.cross(
+        current,
+        pointUnit,
+        new Cartesian3()
+      ),
+      new Cartesian3()
+    )
+
+  const turned =
+    Matrix3.multiplyByVector(
+      Matrix3.fromQuaternion(
+        Quaternion.fromAxisAngle(
+          axis,
+          angle *
+            Math.min(
+              1,
+              fraction
+            )
+        )
+      ),
+      current,
+      new Cartesian3()
+    )
+
+  setOrbitAnglesFromUnitVector(
+    turned
+  )
 }
+
+// Positive steps zoom out, negative steps zoom in.
+function zoomCamera(
+  steps: number,
+  screenPosition?: Cartesian2
+) {
+  const entity =
+    activeCameraTargetEntity
+
+  if (
+    !entity ||
+    steps === 0 ||
+    !Number.isFinite(steps)
+  ) {
+    return
+  }
+
+  const minimum =
+    getMinimumCameraRange(
+      entity
+    )
+
+  const offset =
+    minimum *
+    ZOOM_HEIGHT_OFFSET_RATIO
+
+  const height =
+    Math.max(
+      orbitCamera.targetRange - minimum,
+      0
+    ) +
+    offset
+
+  const nextHeight =
+    height *
+    Math.pow(
+      1 +
+        Math.max(
+          0.01,
+          cameraTuningSettings
+            .zoomStepFraction
+        ),
+      steps
+    )
+
+  orbitCamera.targetRange =
+    clampCameraRange(
+      minimum +
+        Math.max(
+          0,
+          nextHeight - offset
+        ),
+      entity
+    )
+
+  if (
+    steps < 0 &&
+    screenPosition
+  ) {
+    turnCameraTowardsPointer(
+      entity,
+      screenPosition,
+      1 -
+        nextHeight /
+          height
+    )
+  }
+}
+
+function getCanvasPosition(
+  event: MouseEvent
+) {
+  const bounds =
+    viewer.scene.canvas
+      .getBoundingClientRect()
+
+  return new Cartesian2(
+    event.clientX - bounds.left,
+    event.clientY - bounds.top
+  )
+}
+
+const activeCameraPointers =
+  new Map<number, Cartesian2>()
+
+let cameraDragButton = 0
+
+let cameraPinchDistance = 0
+
+function getCameraPinchDistance() {
+  const [first, second] =
+    [...activeCameraPointers.values()]
+
+  return first && second
+    ? Cartesian2.distance(
+        first,
+        second
+      )
+    : 0
+}
+
+function releaseCameraPointer(
+  pointerId: number
+) {
+  activeCameraPointers.delete(
+    pointerId
+  )
+
+  cameraPinchDistance =
+    getCameraPinchDistance()
+}
+
+viewer.scene.canvas.addEventListener(
+  'pointerdown',
+  (event) => {
+    activeCameraPointers.set(
+      event.pointerId,
+      getCanvasPosition(
+        event
+      )
+    )
+
+    if (activeCameraPointers.size === 1) {
+      cameraDragButton =
+        event.button
+    }
+
+    cameraPinchDistance =
+      getCameraPinchDistance()
+  }
+)
+
+window.addEventListener(
+  'pointermove',
+  (event) => {
+    const previous =
+      activeCameraPointers.get(
+        event.pointerId
+      )
+
+    if (!previous) {
+      return
+    }
+
+    if (
+      event.pointerType === 'mouse' &&
+      event.buttons === 0
+    ) {
+      releaseCameraPointer(
+        event.pointerId
+      )
+
+      return
+    }
+
+    const current =
+      getCanvasPosition(
+        event
+      )
+
+    activeCameraPointers.set(
+      event.pointerId,
+      current
+    )
+
+    if (activeCameraPointers.size >= 2) {
+      const distance =
+        getCameraPinchDistance()
+
+      if (
+        cameraPinchDistance > 0 &&
+        distance > 0
+      ) {
+        zoomCamera(
+          Math.log(
+            cameraPinchDistance /
+              distance
+          ) /
+            Math.log(
+              1 +
+                Math.max(
+                  0.01,
+                  cameraTuningSettings
+                    .zoomStepFraction
+                )
+            )
+        )
+      }
+
+      cameraPinchDistance =
+        distance
+
+      return
+    }
+
+    const deltaX =
+      current.x - previous.x
+    const deltaY =
+      current.y - previous.y
+
+    if (
+      deltaX === 0 &&
+      deltaY === 0
+    ) {
+      return
+    }
+
+    if (cameraDragButton === 2) {
+      // Right-drag: up zooms in, down zooms out.
+      zoomCamera(
+        deltaY /
+          DRAG_PIXELS_PER_ZOOM_STEP
+      )
+
+      return
+    }
+
+    orbitCameraBy(
+      deltaX,
+      deltaY
+    )
+  }
+)
+
+for (const type of [
+  'pointerup',
+  'pointercancel',
+] as const) {
+  window.addEventListener(
+    type,
+    (event) => {
+      releaseCameraPointer(
+        event.pointerId
+      )
+    }
+  )
+}
+
+window.addEventListener(
+  'blur',
+  () => {
+    activeCameraPointers.clear()
+    cameraPinchDistance = 0
+  }
+)
+
+viewer.scene.canvas.addEventListener(
+  'wheel',
+  (event) => {
+    event.preventDefault()
+
+    const pixels =
+      event.deltaMode === WheelEvent.DOM_DELTA_LINE
+        ? event.deltaY * 40
+        : event.deltaMode === WheelEvent.DOM_DELTA_PAGE
+          ? event.deltaY * 800
+          : event.deltaY
+
+    zoomCamera(
+      pixels /
+        WHEEL_PIXELS_PER_ZOOM_STEP,
+      getCanvasPosition(
+        event
+      )
+    )
+  },
+  {
+    passive: false,
+  }
+)
+
+viewer.scene.canvas.addEventListener(
+  'contextmenu',
+  (event) => {
+    event.preventDefault()
+  }
+)
 
 function clearNativeTrackedEntity() {
   if (!viewer.trackedEntity) {
@@ -8065,49 +8213,12 @@ function clearNativeTrackedEntity() {
     false
 }
 
-function trackBody(
-  entity: Entity
+function centreCameraOnBody(
+  entity: Entity,
+  physicalPosition: Cartesian3,
+  range: number,
+  directionWC: Cartesian3
 ) {
-  const physicalPosition =
-    getEntityPhysicalPosition(
-      entity
-    )
-
-  if (!physicalPosition) {
-    return
-  }
-
-  clearNativeTrackedEntity()
-
-  const currentRange =
-    Math.max(
-      Cartesian3.distance(
-        viewer.camera.positionWC,
-        cameraCentrePosition
-      ),
-      1
-    )
-
-  const range =
-    currentRange
-
-  const directionWC =
-    Cartesian3.clone(
-      viewer.camera.directionWC
-    )
-
-  const constraintAxisWC =
-    getCameraConstraintAxisWorld(
-      entity
-    )
-
-  const upWC =
-    getConstraintAlignedUp(
-      directionWC,
-      constraintAxisWC,
-      viewer.camera.upWC
-    )
-
   activeCameraTargetEntity =
     entity
 
@@ -8124,46 +8235,139 @@ function trackBody(
     viewer.clock.currentTime
   )
 
-  const position =
-    getEntityPosition(
-      entity
-    )
-
-  if (!position) {
-    return
-  }
-
-  const destination =
-    Cartesian3.subtract(
-      position,
-      Cartesian3.multiplyByScalar(
+  setOrbitAnglesFromUnitVector(
+    Cartesian3.normalize(
+      Cartesian3.negate(
         directionWC,
-        range,
         new Cartesian3()
       ),
       new Cartesian3()
     )
+  )
 
-  cameraCentrePosition =
-    Cartesian3.clone(
-      position,
-      cameraCentrePosition
+  orbitCamera.range =
+    clampCameraRange(
+      range,
+      entity
     )
 
-  setCameraWorldStateForCentre(
-    cameraCentrePosition,
-    destination,
-    directionWC,
-    upWC
-  )
+  orbitCamera.targetRange =
+    orbitCamera.range
 
-  updateCameraConstraintAxis(
-    entity
-  )
-
-  updateCameraZoomRate()
+  applyOrbitCamera()
 
   updateSelectedBodyInfo()
+}
+
+// Switching target keeps the current view direction and distance, so the new
+// body slides to the centre rather than the camera jumping.
+function trackBody(
+  entity: Entity
+) {
+  const physicalPosition =
+    getEntityPhysicalPosition(
+      entity
+    )
+
+  if (!physicalPosition) {
+    return
+  }
+
+  clearNativeTrackedEntity()
+
+  const previousEntity =
+    activeCameraTargetEntity
+
+  const previousCentre =
+    previousEntity
+      ? getEntityRenderPosition(
+          previousEntity
+        )
+      : undefined
+
+  if (
+    !cameraTuningSettings.flyToEnabled ||
+    !previousEntity ||
+    previousEntity === entity ||
+    !previousCentre
+  ) {
+    cameraFlight = undefined
+
+    centreCameraOnBody(
+      entity,
+      physicalPosition,
+      orbitCamera.range,
+      Cartesian3.clone(
+        viewer.camera.directionWC
+      )
+    )
+
+    return
+  }
+
+  const previousPhysical =
+    Cartesian3.add(
+      previousCentre,
+      renderOrigin,
+      new Cartesian3()
+    )
+
+  const startOffset =
+    Cartesian3.subtract(
+      previousPhysical,
+      physicalPosition,
+      new Cartesian3()
+    )
+
+  const startRange =
+    orbitCamera.range
+
+  const directionWC =
+    Cartesian3.clone(
+      viewer.camera.directionWC
+    )
+
+  centreCameraOnBody(
+    entity,
+    physicalPosition,
+    startRange,
+    directionWC
+  )
+
+  // Arrive framing the whole body; the flight eases the range there.
+  orbitCamera.targetRange =
+    clampCameraRange(
+      getWholeBodyCameraRange(
+        getEntityRadius(
+          entity
+        ) ?? 1
+      ),
+      entity
+    )
+
+  cameraFlight = {
+    startOffset,
+    startRange:
+      Math.max(
+        startRange,
+        1
+      ),
+    peakRange:
+      Cartesian3.magnitude(
+        startOffset
+      ) * 0.8,
+    startTime:
+      performance.now(),
+    durationSeconds:
+      cameraTuningSettings.flyToSeconds,
+  }
+
+  // centreCameraOnBody snapped the range; restart from the old one so the
+  // first frame matches where the camera already was.
+  orbitCamera.range =
+    cameraFlight.startRange
+
+  applyOrbitCamera()
 }
 
 function getWholeBodyCameraRange(
@@ -8204,80 +8408,14 @@ function frameBodyAtRange(
 
   clearNativeTrackedEntity()
 
-  const normalisedDirectionWC =
-    Cartesian3.normalize(
-      directionWC,
-      new Cartesian3()
-    )
+  cameraFlight = undefined
 
-  const constraintAxisWC =
-    getCameraConstraintAxisWorld(
-      entity
-    )
-
-  const upWC =
-    getConstraintAlignedUp(
-      normalisedDirectionWC,
-      constraintAxisWC,
-      Cartesian3.UNIT_Z
-    )
-
-  activeCameraTargetEntity =
-    entity
-
-  setRenderOrigin(
-    physicalPosition
+  centreCameraOnBody(
+    entity,
+    physicalPosition,
+    range,
+    directionWC
   )
-
-  updateRenderedBodyPositions(
-    viewer.clock.currentTime,
-    false
-  )
-
-  refreshEntityDisplayNow(
-    viewer.clock.currentTime
-  )
-
-  const position =
-    getEntityPosition(
-      entity
-    )
-
-  if (!position) {
-    return false
-  }
-
-  const destination =
-    Cartesian3.subtract(
-      position,
-      Cartesian3.multiplyByScalar(
-        normalisedDirectionWC,
-        range,
-        new Cartesian3()
-      ),
-      new Cartesian3()
-    )
-
-  cameraCentrePosition =
-    Cartesian3.clone(
-      position,
-      cameraCentrePosition
-    )
-
-  setCameraWorldStateForCentre(
-    cameraCentrePosition,
-    destination,
-    normalisedDirectionWC,
-    upWC
-  )
-
-  updateCameraConstraintAxis(
-    entity
-  )
-
-  updateCameraZoomRate()
-
-  updateSelectedBodyInfo()
 
   return true
 }
@@ -9435,40 +9573,6 @@ function drawOrbitOverlay() {
 // BILLBOARD FADE
 // --------------------------------------------------
 
-function moveBillboardAlphaToward(
-  billboardColor: ConstantProperty,
-  state: BillboardState,
-  targetAlpha: number,
-  deltaSeconds: number,
-  fadeDuration: number
-) {
-  const alphaStep =
-    deltaSeconds /
-    fadeDuration
-
-  if (state.alpha < targetAlpha) {
-    state.alpha =
-      Math.min(
-        targetAlpha,
-        state.alpha + alphaStep
-      )
-  }
-
-  if (state.alpha > targetAlpha) {
-    state.alpha =
-      Math.max(
-        targetAlpha,
-        state.alpha - alphaStep
-      )
-  }
-
-  billboardColor.setValue(
-    Color.WHITE.withAlpha(
-      state.alpha
-    )
-  )
-}
-
 function getPixelDiameter(
   position: Cartesian3,
   radius: number
@@ -9572,15 +9676,86 @@ function updateEarthTextureTier() {
   viewer.scene.requestRender()
 }
 
-function updateBillboardFade(
+// --------------------------------------------------
+// ICON VISIBILITY
+// --------------------------------------------------
+//
+// One pass per frame owns every icon. It first decides each icon's target
+// from this frame's state only, then fades each icon once. Decisions never
+// read another icon's half-faded alpha, and every cut-off has a lower level
+// for switching back, so small camera movements near a threshold cannot make
+// icons flicker or pop.
+
+const ICON_FADE_IN_SECONDS = 0.2
+const ICON_FADE_OUT_SECONDS = 0.3
+
+// Local view starts at localViewPixelDiameter and only ends once the target
+// shrinks below this fraction of it.
+const LOCAL_VIEW_EXIT_RATIO = 0.8
+
+let localViewActive = false
+
+function isTrackedBodyLocalView() {
+  return localViewActive
+}
+
+function updateLocalViewState() {
+  const trackedEntity =
+    activeCameraTargetEntity
+
+  const position =
+    trackedEntity
+      ? getEntityRenderPosition(
+          trackedEntity
+        )
+      : undefined
+
+  const radius =
+    trackedEntity
+      ? getEntityRadius(
+          trackedEntity
+        )
+      : undefined
+
+  if (
+    !trackedEntity ||
+    !position ||
+    !radius
+  ) {
+    localViewActive = false
+
+    return
+  }
+
+  const threshold =
+    (
+      getBodyTuningForEntity(
+        trackedEntity
+      ) ??
+      bodyTuningSettings.planet
+    ).localViewPixelDiameter
+
+  const pixelDiameter =
+    getPixelDiameter(
+      position,
+      radius
+    )
+
+  localViewActive =
+    localViewActive
+      ? pixelDiameter >=
+        threshold * LOCAL_VIEW_EXIT_RATIO
+      : pixelDiameter >= threshold
+}
+
+// Size rule: an icon stands in for a body until the body itself is big enough
+// to see. It hides at fadeOut pixels and only returns below fadeIn pixels.
+function updateIconSizeState(
+  state: BillboardState,
   position: Cartesian3,
   radius: number,
-  billboardColor: ConstantProperty,
-  state: BillboardState,
-  deltaSeconds: number,
-  fadeOutThreshold: number = 16,
-  fadeInThreshold: number = 15.5,
-  fadeDuration: number = 0.4
+  fadeOutThreshold: number,
+  fadeInThreshold: number
 ) {
   const pixelDiameter =
     getPixelDiameter(
@@ -9588,174 +9763,66 @@ function updateBillboardFade(
       radius
     )
 
-  const wasSuppressedByContext =
-    state.suppressedByContext
-  const wasVisible =
-    state.visible
-
-  state.suppressedByContext =
-    false
-
   state.pixelDiameter =
     pixelDiameter
-
-
-  // --------------------------------------------------
-  // HYSTERESIS
-  // --------------------------------------------------
 
   if (
     state.visible &&
     pixelDiameter >= fadeOutThreshold
   ) {
     state.visible = false
-  }
-
-  if (
+  } else if (
     !state.visible &&
     pixelDiameter <= fadeInThreshold
   ) {
     state.visible = true
   }
 
-  // --------------------------------------------------
-  // FIXED-TIME FADE
-  // --------------------------------------------------
-
-  const targetAlpha =
-    state.visible
-      ? 1
-      : 0
-
   state.hiddenBySize =
     !state.visible
-
-  // Local-view suppression never changes size visibility. Once the camera has
-  // left that view, restore an eligible icon in this frame rather than leaving
-  // it at a nearly-invisible intermediate alpha during the return zoom.
-  if (
-    state.visible &&
-    !isTrackedBodyLocalView() &&
-    (wasSuppressedByContext ||
-      !wasVisible)
-  ) {
-    state.alpha = 1
-    billboardColor.setValue(
-      Color.WHITE.withAlpha(1)
-    )
-
-    return
-  }
-
-  moveBillboardAlphaToward(
-    billboardColor,
-    state,
-    targetAlpha,
-    deltaSeconds,
-    fadeDuration
-  )
 }
 
-function updateMoonBillboardFade(
-  position: Cartesian3,
-  radius: number,
+function fadeIcon(
   billboardColor: ConstantProperty,
   state: BillboardState,
-  parentBillboardState: BillboardState,
-  parentIconSuppressed: boolean,
-  settings: BodyTuningSettings,
-  deltaSeconds: number
+  deltaSeconds: number,
+  alphaScale: number = 1
 ) {
-  if (
-    !parentIconSuppressed &&
-    !parentBillboardState
-      .suppressedByContext &&
-    !parentBillboardState
-      .hiddenBySize &&
-    parentBillboardState.alpha > 0.05
-  ) {
-    state.visible = false
-    state.hiddenBySize = false
-    state.suppressedByContext = true
-    state.pixelDiameter =
-      getPixelDiameter(
-        position,
-        radius
-      )
+  const show =
+    state.visible &&
+    !state.suppressedByContext
 
-    moveBillboardAlphaToward(
-      billboardColor,
-      state,
-      0,
-      deltaSeconds,
-      0.25
+  state.alpha =
+    show
+      ? Math.min(
+          1,
+          state.alpha +
+            deltaSeconds /
+              ICON_FADE_IN_SECONDS
+        )
+      : Math.max(
+          0,
+          state.alpha -
+            deltaSeconds /
+              ICON_FADE_OUT_SECONDS
+        )
+
+  billboardColor.setValue(
+    Color.WHITE.withAlpha(
+      state.alpha *
+        alphaScale
     )
-
-    return
-  }
-
-  updateBillboardFade(
-    position,
-    radius,
-    billboardColor,
-    state,
-    deltaSeconds,
-    settings.iconFadeOutPixelDiameter,
-    settings.iconFadeInPixelDiameter,
-    0.25
   )
 }
 
-function updateSunFlare(
-  settings: BodyTuningSettings,
-  deltaSeconds: number
-) {
-  const cameraToSun =
-    Cartesian3.subtract(
-      viewer.camera.positionWC,
-      sunRenderPosition,
-      new Cartesian3()
-    )
-
-  if (Cartesian3.magnitude(cameraToSun) >= 1) {
-    Cartesian3.normalize(
-      cameraToSun,
-      cameraToSun
-    )
-
-    Cartesian3.multiplyByScalar(
-      cameraToSun,
-      sun_rad * 1.002,
-      cameraToSun
-    )
-
-    Cartesian3.add(
-      sunRenderPosition,
-      cameraToSun,
-      sunFlareRenderPosition
-    )
-
-    sunFlarePositionProperty.setValue(
-      sunFlareRenderPosition
-    )
-  }
-
-  updateBillboardFade(
-    sunRenderPosition,
-    sun_rad,
-    sunBillboardColor,
-    sunBillboardState,
-    deltaSeconds,
-    settings.iconFadeOutPixelDiameter,
-    settings.iconFadeInPixelDiameter
-  )
-
+function getSunIconDistanceAlpha() {
   const distanceInAu =
     Cartesian3.distance(
       viewer.camera.positionWC,
       sunRenderPosition
     ) / AU
-  const distanceAlpha = Math.max(
+
+  return Math.max(
     0.18,
     Math.min(
       1,
@@ -9765,136 +9832,140 @@ function updateSunFlare(
         )
     )
   )
-
-  sunBillboardColor.setValue(
-    Color.WHITE.withAlpha(
-      sunBillboardState.alpha *
-        distanceAlpha
-    )
-  )
 }
 
-function isTrackedBodyLocalView() {
-  const trackedEntity =
-    activeCameraTargetEntity
-
-  if (!trackedEntity) {
-    return false
-  }
-
-  const position =
-    getEntityRenderPosition(
-      trackedEntity
+function updateSunFlarePosition() {
+  const cameraToSun =
+    Cartesian3.subtract(
+      viewer.camera.positionWC,
+      sunRenderPosition,
+      new Cartesian3()
     )
 
-  const radius =
-    getEntityRadius(
-      trackedEntity
-    )
-
-  if (
-    !position ||
-    !radius
-  ) {
-    return false
-  }
-
-  return (
-    getPixelDiameter(
-      position,
-      radius
-    ) >=
-    (
-      getBodyTuningForEntity(
-        trackedEntity
-      ) ??
-      bodyTuningSettings.planet
-    ).localViewPixelDiameter
-  )
-}
-
-function hideBillboardForLocalBodyView(
-  billboardColor: ConstantProperty,
-  state: BillboardState,
-  deltaSeconds: number
-) {
-  state.suppressedByContext =
-    true
-
-  moveBillboardAlphaToward(
-    billboardColor,
-    state,
-    0,
-    deltaSeconds,
-    0.2
-  )
-}
-
-function hideAllBillboardsForLocalBodyView(
-  deltaSeconds: number
-) {
-  if (!isTrackedBodyLocalView()) {
+  if (Cartesian3.magnitude(cameraToSun) < 1) {
     return
   }
 
-  hideBillboardForLocalBodyView(
+  Cartesian3.normalize(
+    cameraToSun,
+    cameraToSun
+  )
+
+  Cartesian3.multiplyByScalar(
+    cameraToSun,
+    sun_rad * 1.002,
+    cameraToSun
+  )
+
+  Cartesian3.add(
+    sunRenderPosition,
+    cameraToSun,
+    sunFlareRenderPosition
+  )
+
+  sunFlarePositionProperty.setValue(
+    sunFlareRenderPosition
+  )
+}
+
+function updateIconVisibility(
+  deltaSeconds: number
+) {
+  updateLocalViewState()
+
+  // In local view every planet icon and the Sun's icon step aside. Moons of
+  // a targeted planet stay available; when the Sun, a moon or a spacecraft is
+  // the target, every moon icon steps aside too.
+  const activePlanet =
+    localViewActive
+      ? planetRenderData.find(
+          (renderData) =>
+            renderData.entity ===
+            activeCameraTargetEntity
+        )
+      : undefined
+
+  const sunSettings =
+    getBodyTuningSettings(
+      'Sun',
+      'sun'
+    )
+
+  updateIconSizeState(
+    sunBillboardState,
+    sunRenderPosition,
+    sun_rad,
+    sunSettings.iconFadeOutPixelDiameter,
+    sunSettings.iconFadeInPixelDiameter
+  )
+
+  sunBillboardState.suppressedByContext =
+    localViewActive
+
+  fadeIcon(
     sunBillboardColor,
     sunBillboardState,
-    deltaSeconds
+    deltaSeconds,
+    getSunIconDistanceAlpha()
   )
 
   for (const renderData of planetRenderData) {
-    hideBillboardForLocalBodyView(
+    const settings =
+      getPlanetTuning(
+        renderData
+      )
+
+    updateIconSizeState(
+      renderData.billboardState,
+      renderData.currentPosition,
+      renderData.planet.radius,
+      settings.iconFadeOutPixelDiameter,
+      settings.iconFadeInPixelDiameter
+    )
+
+    renderData.billboardState.suppressedByContext =
+      localViewActive
+
+    fadeIcon(
       renderData.billboardColor,
       renderData.billboardState,
       deltaSeconds
     )
   }
 
-  const activePlanet =
-    planetRenderData.find(
-      (renderData) =>
-        renderData.entity ===
-        activeCameraTargetEntity
-    )
-
-  if (activePlanet) {
-    for (const renderData of moonRenderData) {
-      if (
-        renderData.parent ===
-        activePlanet
-      ) {
-        continue
-      }
-
-      hideBillboardForLocalBodyView(
-        renderData.billboardColor,
-        renderData.billboardState,
-        deltaSeconds
-      )
-    }
-
-    return
-  }
-
-  if (
-    activeCameraTargetEntity !== sunEntity &&
-    !isEntityMoon(
-      activeCameraTargetEntity
-    )
-  ) {
-    return
-  }
-
+  // Planets are decided above, so moons read their parent's decision for
+  // this frame. Outside local view a moon icon waits until its parent's icon
+  // has stepped aside, which hands the system over from one icon to many.
   for (const renderData of moonRenderData) {
-    hideBillboardForLocalBodyView(
+    const settings =
+      getMoonTuning(
+        renderData
+      )
+
+    updateIconSizeState(
+      renderData.billboardState,
+      renderData.currentPosition,
+      renderData.moon.radius,
+      settings.iconFadeOutPixelDiameter,
+      settings.iconFadeInPixelDiameter
+    )
+
+    const parentState =
+      renderData.parent.billboardState
+
+    renderData.billboardState.suppressedByContext =
+      localViewActive
+        ? renderData.parent !== activePlanet
+        : parentState.visible &&
+          !parentState.suppressedByContext
+
+    fadeIcon(
       renderData.billboardColor,
       renderData.billboardState,
       deltaSeconds
     )
   }
 }
-
 
 // --------------------------------------------------
 // UPDATE EVERYTHING EACH FRAME
@@ -9999,82 +10070,23 @@ viewer.scene.preUpdate.addEventListener(() => {
 
 
   // --------------------------------------------------
-  // CAMERA CENTRE
+  // CAMERA
   // --------------------------------------------------
 
-  updateCameraCentre()
-
-  updateCameraZoomRate()
+  updateOrbitCamera(
+    deltaSeconds
+  )
 
   updateEarthTextureTier()
 
 
   // --------------------------------------------------
-  // SUN
+  // ICONS
   // --------------------------------------------------
 
-  const sunSettings =
-    getBodyTuningSettings(
-      'Sun',
-      'sun'
-    )
+  updateSunFlarePosition()
 
-  updateSunFlare(
-    sunSettings,
-    deltaSeconds
-  )
-
-
-  // --------------------------------------------------
-  // PLANETS
-  // --------------------------------------------------
-
-  for (const renderData of planetRenderData) {
-    const planetSettings =
-      getPlanetTuning(
-        renderData
-      )
-
-    updateBillboardFade(
-      renderData.currentPosition,
-      renderData.planet.radius,
-      renderData.billboardColor,
-      renderData.billboardState,
-      deltaSeconds,
-      planetSettings.iconFadeOutPixelDiameter,
-      planetSettings.iconFadeInPixelDiameter
-    )
-  }
-
-  const parentIconsSuppressed =
-    isTrackedBodyLocalView()
-
-
-  // --------------------------------------------------
-  // MOONS
-  // --------------------------------------------------
-
-  for (const renderData of moonRenderData) {
-    updateMoonBillboardFade(
-      renderData.currentPosition,
-      renderData.moon.radius,
-      renderData.billboardColor,
-      renderData.billboardState,
-      renderData.parent.billboardState,
-      parentIconsSuppressed,
-      getMoonTuning(
-        renderData
-      ),
-      deltaSeconds
-    )
-  }
-
-
-  // --------------------------------------------------
-  // LOCAL BODY VIEW
-  // --------------------------------------------------
-
-  hideAllBillboardsForLocalBodyView(
+  updateIconVisibility(
     deltaSeconds
   )
 })
@@ -10112,13 +10124,13 @@ const openedOnEarth =
 if (openedOnEarth) {
   updateEarthTextureTier()
 } else {
-  viewer.camera.lookAt(
-    sun_pos,
-
-    new HeadingPitchRange(
+  frameBodyAtRange(
+    sunEntity,
+    AU * 90,
+    new Cartesian3(
       0,
-      -0.45,
-      AU * 90
+      -0.9,
+      -0.44
     )
   )
 }
