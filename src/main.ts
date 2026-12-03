@@ -59,6 +59,7 @@ import {
 import {
   planets,
   majorMoons,
+  namedBodySpins,
 } from './bodies'
 import {
   degToRad,
@@ -100,6 +101,13 @@ import {
   setBodyPrimitiveTexture,
 } from './bodyPrimitives'
 import './timeline'
+import './timelineMenu'
+import {
+  type GlareOccluder,
+  isSunGlareEnabled,
+  setSunGlareEnabled,
+  updateSunGlare,
+} from './sunGlare'
 import {
   julianDateFromJulianDay,
   julianDayFromJulianDate,
@@ -131,6 +139,256 @@ import {
   setBordersEnabled,
   updateHistoricalBorders,
 } from './historicalBorders'
+
+
+// --------------------------------------------------
+// FAST TIME
+// --------------------------------------------------
+//
+// When time runs fast or is scrubbed, the view used to be chaotic: the
+// camera was fixed to the stars while the planet under it spun many times a
+// second.
+//
+// Body-fixed camera: the orbit camera's yaw and pitch are measured in the
+// tracked body's own rotating frame, so the body stays perfectly still on
+// screen whatever the clock does. The Sun and stars move instead.
+//
+// Steady spin: above a threshold rate, planets are drawn at the same time of
+// day as when fast time began, like a strobe, so the day/night line holds
+// still too rather than flickering round. When time slows again the true
+// time of day eases back in.
+
+// Two hours of simulated time per real second.
+const FAST_TIME_SECONDS_PER_SECOND = 2 * 3600
+
+// Stay in fast mode this long after the rate drops, so the gaps between
+// mouse moves while scrubbing don't flicker in and out of it.
+const FAST_TIME_HOLD_SECONDS = 0.4
+
+// How long the true time of day takes to ease back in afterwards.
+const STEADY_SPIN_RELEASE_SECONDS = 0.8
+
+// Faster than this, the seasons flick past in a second or two and the
+// day/night line swings about, so the night shading fades away until time
+// slows down again.
+const NIGHT_HIDE_SECONDS_PER_SECOND = 30 * 86_400
+const NIGHT_HIDE_HOLD_SECONDS = 0.6
+const NIGHT_FADE_OUT_SECONDS = 0.25
+const NIGHT_FADE_IN_SECONDS = 0.6
+
+let nightHideHoldSeconds = 0
+
+// 0 shows night shading as normal, 1 lights every body fully.
+let nightShadingHidden = 0
+
+let bodyFixedCameraEnabled = true
+
+let steadySpinEnabled = true
+
+let steadySpinAnchorJulianDay:
+  | number
+  | undefined
+
+let fastTimeHoldSeconds = 0
+
+// 1 while holding the time of day, falling to 0 as the true one eases back.
+let steadySpinStrength = 0
+
+let lastFastTimeSample:
+  | { julianDay: number, realTime: number }
+  | undefined
+
+function updateFastTimeState() {
+  const julianDay =
+    getJulianDay(
+      viewer.clock.currentTime
+    )
+
+  const realTime =
+    performance.now()
+
+  if (lastFastTimeSample) {
+    const realSeconds =
+      Math.max(
+        (realTime - lastFastTimeSample.realTime) / 1000,
+        1 / 240
+      )
+
+    const rate =
+      Math.abs(
+        julianDay -
+          lastFastTimeSample.julianDay
+      ) *
+      86_400 /
+      realSeconds
+
+    nightHideHoldSeconds =
+      rate > NIGHT_HIDE_SECONDS_PER_SECOND
+        ? NIGHT_HIDE_HOLD_SECONDS
+        : nightHideHoldSeconds - realSeconds
+
+    nightShadingHidden =
+      nightHideHoldSeconds > 0
+        ? Math.min(
+            1,
+            nightShadingHidden +
+              realSeconds / NIGHT_FADE_OUT_SECONDS
+          )
+        : Math.max(
+            0,
+            nightShadingHidden -
+              realSeconds / NIGHT_FADE_IN_SECONDS
+          )
+
+    if (rate > FAST_TIME_SECONDS_PER_SECOND) {
+      fastTimeHoldSeconds =
+        FAST_TIME_HOLD_SECONDS
+
+      if (steadySpinAnchorJulianDay === undefined) {
+        steadySpinAnchorJulianDay =
+          lastFastTimeSample.julianDay
+      } else if (steadySpinStrength < 1) {
+        // Back to fast time while easing out: re-anchor at the time of day
+        // Earth is showing now, so nothing jumps.
+        steadySpinAnchorJulianDay =
+          lastFastTimeSample.julianDay -
+          getSteadySpinOffsetDays(
+            lastFastTimeSample.julianDay,
+            1
+          )
+      }
+
+      steadySpinStrength = 1
+    } else if (steadySpinAnchorJulianDay !== undefined) {
+      fastTimeHoldSeconds -=
+        realSeconds
+
+      if (fastTimeHoldSeconds <= 0) {
+        steadySpinStrength -=
+          realSeconds /
+          STEADY_SPIN_RELEASE_SECONDS
+
+        if (steadySpinStrength <= 0) {
+          steadySpinStrength = 0
+          steadySpinAnchorJulianDay =
+            undefined
+        }
+      }
+    }
+  }
+
+  lastFastTimeSample = {
+    julianDay,
+    realTime,
+  }
+
+}
+
+// Earth repeats its look every solar day; other bodies every rotation.
+function getSteadySpinPeriodDays(
+  name: string
+): number | undefined {
+  if (name === 'Earth') {
+    return 1
+  }
+
+  const spin =
+    namedBodySpins[name]
+
+  return spin && name !== 'Moon'
+    ? Math.abs(spin.rotationPeriodHours) / 24
+    : undefined
+}
+
+// How far back from the true time to draw a body so it shows the anchored
+// time of day, scaled down while the true time of day eases back in.
+function getSteadySpinOffsetDays(
+  julianDay: number,
+  period: number
+): number {
+  if (steadySpinAnchorJulianDay === undefined) {
+    return 0
+  }
+
+  const cycles =
+    (
+      julianDay -
+      steadySpinAnchorJulianDay
+    ) /
+    period
+
+  const ease =
+    steadySpinStrength *
+    steadySpinStrength *
+    (3 - 2 * steadySpinStrength)
+
+  // Nearest whole rotation, so easing out takes the short way round.
+  return (cycles - Math.round(cycles)) * period * ease
+}
+
+// The rotation to draw a body with: the true one, or during fast time the
+// one at the same point in its day as when fast time began.
+function getDisplayedBodyRotation(
+  name: string,
+  time: JulianDate
+) {
+  const period =
+    getSteadySpinPeriodDays(
+      name
+    )
+
+  if (
+    !steadySpinEnabled ||
+    steadySpinAnchorJulianDay === undefined ||
+    !period
+  ) {
+    return getBodyRotationMatrix(
+      name,
+      time
+    )
+  }
+
+  // (JulianDate.addDays only moves whole days, so step in seconds.)
+  return getBodyRotationMatrix(
+    name,
+    JulianDate.addSeconds(
+      time,
+      -getSteadySpinOffsetDays(
+        getJulianDay(time),
+        period
+      ) * 86_400,
+      new JulianDate()
+    )
+  )
+}
+
+// World-from-camera-frame rotation for the orbit camera: the tracked body's
+// drawn rotation, or the ecliptic frame when it has none.
+const orbitFrame =
+  Matrix3.clone(
+    Matrix3.IDENTITY
+  )
+
+const orbitFrameTranspose =
+  Matrix3.clone(
+    Matrix3.IDENTITY
+  )
+
+let orbitFrameKey:
+  | object
+  | undefined
+
+// The stars are drawn at orbitFrame · starFieldOffset · J2000. Keeping the
+// offset fixed while the frame turns freezes them on screen; when the frame
+// is swapped for another body's, the offset absorbs the change so they don't
+// jump.
+const starFieldOffset =
+  Matrix3.clone(
+    Matrix3.IDENTITY
+  )
+
+const previousOrbitFrame =
+  new Matrix3()
 
 const orbitOverlayCanvas =
   document.createElement('canvas')
@@ -177,9 +435,16 @@ const skyBoxBaseUrl = buildModuleUrl(
   'Assets/Textures/SkyBox/tycho2t3_80'
 )
 
-const starFieldTransform = Matrix3.fromRotationX(
+const starFieldJ2000 = Matrix3.fromRotationX(
   -J2000_OBLIQUITY
 )
+
+// Turned each frame with the orbit camera's frame (see updateOrbitFrame), so
+// the stars stay frozen on screen however the clock moves.
+const starFieldTransform =
+  Matrix3.clone(
+    starFieldJ2000
+  )
 
 viewer.scene.primitives.add(
   new CubeMapPanorama({
@@ -275,6 +540,9 @@ function updateBodyDayNightMaterial(
   // updated vector so each frame receives the current sun direction.
   lighting.material.uniforms.sunDirectionEC =
     lighting.sunDirectionEC
+
+  lighting.material.uniforms.selfIlluminated =
+    nightShadingHidden
 }
 
 const sunBillboardColor =
@@ -2117,6 +2385,43 @@ createNumberControl(
   }
 )
 
+createCheckboxControl(
+  cameraSection,
+  'Turn with the tracked body',
+  'Turn the camera with the body you are tracking, so it stays perfectly still on screen while time runs or you scrub the timeline; the Sun and stars move instead. Off keeps the camera fixed to the stars.',
+  () =>
+    bodyFixedCameraEnabled,
+  (value) => {
+    bodyFixedCameraEnabled =
+      value
+  }
+)
+
+createCheckboxControl(
+  cameraSection,
+  'Sun glare',
+  'Draw the Sun with a camera-lens glare: bloom, starburst and lens ghosts. It fades when a planet or moon covers the Sun.',
+  () =>
+    isSunGlareEnabled(),
+  (value) => {
+    setSunGlareEnabled(
+      value
+    )
+  }
+)
+
+createCheckboxControl(
+  cameraSection,
+  'Steady spin in fast time',
+  'When time runs faster than about two hours a second, or while scrubbing, hold each planet at the same time of day so the day/night line stays put. The true time of day eases back in when you stop.',
+  () =>
+    steadySpinEnabled,
+  (value) => {
+    steadySpinEnabled =
+      value
+  }
+)
+
 const historySection =
   createSettingsSection(
     'History on Earth'
@@ -3158,7 +3463,7 @@ function updateRenderedBodyPositions(
   updateBodyPrimitiveTransform(
     sunBodyPrimitive,
     sunRenderPosition,
-    getBodyRotationMatrix(
+    getDisplayedBodyRotation(
       'Sun',
       currentTime
     )
@@ -3181,7 +3486,7 @@ function updateRenderedBodyPositions(
     )
 
     const rotation =
-      getBodyRotationMatrix(
+      getDisplayedBodyRotation(
         renderData.planet.name,
         currentTime
       )
@@ -3451,12 +3756,23 @@ function getOrbitUnitVector(
       orbitCamera.pitch
     )
 
-  return result
+  return Matrix3.multiplyByVector(
+    orbitFrame,
+    result,
+    result
+  )
 }
 
 function setOrbitAnglesFromUnitVector(
-  unit: Cartesian3
+  worldUnit: Cartesian3
 ) {
+  const unit =
+    Matrix3.multiplyByVector(
+      orbitFrameTranspose,
+      worldUnit,
+      new Cartesian3()
+    )
+
   orbitCamera.yaw =
     Math.atan2(
       unit.y,
@@ -3476,6 +3792,9 @@ function setOrbitAnglesFromUnitVector(
       )
     )
 }
+
+const orbitUpScratch =
+  new Cartesian3()
 
 function applyOrbitCamera() {
   const entity =
@@ -3544,12 +3863,16 @@ function applyOrbitCamera() {
     camera.direction
   )
 
-  // Pitch never reaches the poles, so ecliptic north always gives a level
-  // right vector and the horizon never rolls.
+  // Pitch never reaches the frame's poles, so its north always gives a
+  // level right vector and the horizon never rolls.
   Cartesian3.normalize(
     Cartesian3.cross(
       camera.direction,
-      Cartesian3.UNIT_Z,
+      Matrix3.getColumn(
+        orbitFrame,
+        2,
+        orbitUpScratch
+      ),
       camera.right
     ),
     camera.right
@@ -4189,6 +4512,8 @@ function centreCameraOnBody(
   refreshEntityDisplayNow(
     viewer.clock.currentTime
   )
+
+  updateOrbitFrame()
 
   setOrbitAnglesFromUnitVector(
     Cartesian3.normalize(
@@ -5268,6 +5593,30 @@ function createBodyOrbitGap(
   )
 }
 
+// Close to a planet, the icons and orbits of its moons and spacecraft only
+// get in the way.
+const MOON_HIDE_RANGE_RADII = 8
+
+function isMoonHiddenNearPlanet(
+  renderData: MoonRenderData
+): boolean {
+  if (
+    activeCameraTargetEntity !==
+      renderData.parent.entity
+  ) {
+    return false
+  }
+
+  return (
+    Cartesian3.distance(
+      viewer.camera.positionWC,
+      renderData.parent.currentPosition
+    ) <
+    renderData.parent.planet.radius *
+      MOON_HIDE_RANGE_RADII
+  )
+}
+
 function shouldHideOrbitForBody(
   position: Cartesian3,
   radius: number,
@@ -5467,6 +5816,9 @@ function drawOrbitOverlay() {
 
   for (const renderData of moonRenderData) {
     if (
+      isMoonHiddenNearPlanet(
+        renderData
+      ) ||
       shouldHideOrbitForBody(
         renderData.currentPosition,
         renderData.moon.radius,
@@ -5857,11 +6209,20 @@ function updateIconVisibility(
   sunBillboardState.suppressedByContext =
     localViewActive
 
+  // While night shading is faded out for fast time, the Sun and the Moon
+  // fade with it, so they don't flick about the sky.
+  const fastTimeAlpha =
+    1 - nightShadingHidden
+
+  sunBodyPrimitive.show =
+    nightShadingHidden < 0.5
+
   fadeIcon(
     sunBillboardColor,
     sunBillboardState,
     deltaSeconds,
-    getSunIconDistanceAlpha()
+    getSunIconDistanceAlpha() *
+      fastTimeAlpha
   )
 
   for (const renderData of planetRenderData) {
@@ -5909,15 +6270,31 @@ function updateIconVisibility(
       renderData.parent.billboardState
 
     renderData.billboardState.suppressedByContext =
-      localViewActive
-        ? renderData.parent !== activePlanet
-        : parentState.visible &&
-          !parentState.suppressedByContext
+      isMoonHiddenNearPlanet(
+        renderData
+      ) ||
+      (
+        localViewActive
+          ? renderData.parent !== activePlanet
+          : parentState.visible &&
+            !parentState.suppressedByContext
+      )
+
+    const isEarthMoon =
+      renderData.moon.name === 'Moon'
+
+    if (isEarthMoon) {
+      renderData.bodyPrimitive.show =
+        nightShadingHidden < 0.5
+    }
 
     fadeIcon(
       renderData.billboardColor,
       renderData.billboardState,
-      deltaSeconds
+      deltaSeconds,
+      isEarthMoon
+        ? fastTimeAlpha
+        : 1
     )
   }
 }
@@ -5951,7 +6328,7 @@ function applyPendingEarthFocus() {
   }
 
   const rotation =
-    getBodyRotationMatrix(
+    getDisplayedBodyRotation(
       'Earth',
       viewer.clock.currentTime
     )
@@ -6010,12 +6387,22 @@ function goToHistoricalEvent(
       julianDay
     )
 
+  // A jump is not fast time: show the true time of day straight away.
+  lastFastTimeSample = undefined
+  steadySpinAnchorJulianDay = undefined
+  fastTimeHoldSeconds = 0
+  steadySpinStrength = 0
+  nightHideHoldSeconds = 0
+  nightShadingHidden = 0
+
   resetEventClock(
     julianDay
   )
 
+  // Stays up until the clock moves on.
   pingEvent(
-    event
+    event,
+    true
   )
 
   // Show half a year either side so the timeline is in the right era.
@@ -6058,7 +6445,7 @@ function updateHistoricalEvents() {
   }
 
   const rotation =
-    getBodyRotationMatrix(
+    getDisplayedBodyRotation(
       'Earth',
       viewer.clock.currentTime
     )
@@ -6102,6 +6489,108 @@ function updateHistoricalEvents() {
       earthRenderData.currentPosition
     )
   }
+}
+
+
+function getTrackedBodyPrimitive(
+  entity: Entity
+): Primitive | undefined {
+  if (entity === sunEntity) {
+    return sunBodyPrimitive
+  }
+
+  return (
+    planetRenderData.find(data => data.entity === entity) ??
+    moonRenderData.find(data => data.entity === entity)
+  )?.bodyPrimitive
+}
+
+const trackedRotationScratch =
+  new Matrix3()
+
+// Point the orbit camera's frame at the tracked body's current rotation, as
+// drawn this frame. Call after the bodies' transforms are updated. When the
+// target or the setting changes, the view direction is kept.
+function updateOrbitFrame() {
+  const entity =
+    activeCameraTargetEntity
+
+  const primitive =
+    bodyFixedCameraEnabled && entity
+      ? getTrackedBodyPrimitive(entity)
+      : undefined
+
+  const key =
+    primitive
+
+  const worldUnit =
+    key !== orbitFrameKey
+      ? getOrbitUnitVector()
+      : undefined
+
+  Matrix3.clone(
+    orbitFrame,
+    previousOrbitFrame
+  )
+
+  if (primitive) {
+    Matrix4.getMatrix3(
+      primitive.modelMatrix,
+      trackedRotationScratch
+    )
+
+    Matrix3.clone(
+      trackedRotationScratch,
+      orbitFrame
+    )
+  } else {
+    Matrix3.clone(
+      Matrix3.IDENTITY,
+      orbitFrame
+    )
+  }
+
+  Matrix3.transpose(
+    orbitFrame,
+    orbitFrameTranspose
+  )
+
+  if (worldUnit) {
+    orbitFrameKey = key
+
+    setOrbitAnglesFromUnitVector(
+      worldUnit
+    )
+
+    if (primitive) {
+      // offset' = frame'ᵀ · frame · offset keeps the stars where they are.
+      Matrix3.multiply(
+        Matrix3.multiply(
+          orbitFrameTranspose,
+          previousOrbitFrame,
+          trackedRotationScratch
+        ),
+        starFieldOffset,
+        starFieldOffset
+      )
+    } else {
+      // Camera fixed to the stars again: show them where they really are.
+      Matrix3.clone(
+        Matrix3.IDENTITY,
+        starFieldOffset
+      )
+    }
+  }
+
+  Matrix3.multiply(
+    Matrix3.multiply(
+      orbitFrame,
+      starFieldOffset,
+      trackedRotationScratch
+    ),
+    starFieldJ2000,
+    starFieldTransform
+  )
 }
 
 
@@ -6195,6 +6684,8 @@ viewer.scene.preUpdate.addEventListener(() => {
           )
   }
 
+  updateFastTimeState()
+
   updateRenderOriginForCameraTarget()
 
   updateRenderedBodyPositions(
@@ -6210,6 +6701,8 @@ viewer.scene.preUpdate.addEventListener(() => {
   // --------------------------------------------------
   // CAMERA
   // --------------------------------------------------
+
+  updateOrbitFrame()
 
   applyPendingEarthFocus()
 
@@ -6236,6 +6729,38 @@ viewer.scene.preUpdate.addEventListener(() => {
 viewer.scene.postRender.addEventListener(
   drawOrbitOverlay
 )
+
+// Planets and moons that can pass in front of the Sun.
+function getGlareOccluders(): GlareOccluder[] {
+  const occluders: GlareOccluder[] = []
+
+  for (const renderData of planetRenderData) {
+    occluders.push({
+      position: renderData.currentPosition,
+      radius: renderData.planet.radius,
+    })
+  }
+
+  for (const renderData of moonRenderData) {
+    if (!renderData.moon.isSpacecraft) {
+      occluders.push({
+        position: renderData.currentPosition,
+        radius: renderData.moon.radius,
+      })
+    }
+  }
+
+  return occluders
+}
+
+viewer.scene.postRender.addEventListener(() => {
+  updateSunGlare(
+    sunRenderPosition,
+    sun_rad,
+    getGlareOccluders(),
+    1 - nightShadingHidden
+  )
+})
 
 
 // --------------------------------------------------

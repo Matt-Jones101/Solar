@@ -53,6 +53,9 @@ const DRAG_HIT_PIXELS = 16
 type Ping = {
   event: HistoricalEvent
   remainingSeconds: number
+  // Held pings don't count down: the clock was paused while they were up,
+  // or the person jumped straight to the event.
+  held: boolean
   ageSeconds: number
   position: Cartesian3
   dot: Billboard
@@ -286,13 +289,15 @@ function getPingText(
 }
 
 export function pingEvent(
-  event: HistoricalEvent
+  event: HistoricalEvent,
+  held = false
 ) {
   const existing =
     pings.get(event.id)
 
   if (existing) {
     existing.remainingSeconds = EVENT_PING_SECONDS
+    existing.held = held
     existing.ageSeconds = 0
     return
   }
@@ -340,6 +345,7 @@ export function pingEvent(
   pings.set(event.id, {
     event,
     remainingSeconds: EVENT_PING_SECONDS,
+    held,
     ageSeconds: 0,
     position: new Cartesian3(),
     dot,
@@ -369,7 +375,9 @@ export function getActivePings(): HistoricalEvent[] {
 }
 
 // Pings on the far side of Earth, or when the camera is far away, are easy
-// to miss, so active ones are also listed at the top of the screen.
+// to miss, so active ones are also listed down the left edge. Scrubbing can
+// cross dozens at once, so only the latest few are listed.
+const MAX_TOASTS = 8
 const toastList =
   document.createElement('ol')
 
@@ -382,7 +390,7 @@ let toastKey = ''
 
 function updateToasts() {
   const active =
-    [...pings.values()]
+    [...pings.values()].slice(-MAX_TOASTS)
 
   const key =
     active.map(ping => ping.event.id).join('|')
@@ -691,6 +699,8 @@ window.addEventListener('pointercancel', endDrag)
 
 let lastFrameTime: number | undefined
 
+let wasAnimating = false
+
 export function updateHistoricalEventMarkers(
   frame: EarthFrame,
   currentJulianDay: number,
@@ -729,12 +739,30 @@ export function updateHistoricalEventMarkers(
     }
   }
 
+  const scrubbed =
+    lastJulianDay !== undefined &&
+    lastJulianDay !== currentJulianDay
+
   lastJulianDay = currentJulianDay
+
+  // Pausing holds whatever is up at that moment, until the clock moves
+  // again. Pings met while scrubbing aren't held, so they clear after the
+  // usual few seconds.
+  const justPaused =
+    wasAnimating && !animating
+
+  wasAnimating = animating
 
   for (const [id, ping] of pings) {
     ping.ageSeconds += deltaSeconds
 
-    if (animating) {
+    if (justPaused) {
+      ping.held = true
+    } else if (animating || scrubbed) {
+      ping.held = false
+    }
+
+    if (!ping.held) {
       ping.remainingSeconds -= deltaSeconds
     }
 
