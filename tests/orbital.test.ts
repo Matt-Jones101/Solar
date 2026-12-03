@@ -181,17 +181,15 @@ describe('Spin axes', () => {
       .toBeLessThan(1.1)
   })
 
-  // Known gap: the Moon uses only the constant part of the IAU pole, which sits
-  // almost on the ecliptic pole. The real axis leans 1.54 deg the other way
-  // from its orbit pole (Cassini's laws) and turns with the 18.6-year node
-  // cycle, keeping it 6.68 deg from the orbit normal. This flips to passing
-  // once that is modelled, and should then become a plain test.
-  it.fails('Moon axis stays 6.68° from its orbit normal (Cassini state)', () => {
+  // The Moon follows Cassini's laws: its axis leans 1.54 deg from the ecliptic
+  // pole, away from its orbit pole, and turns with the 18.6-year node cycle.
+  it('Moon axis stays 6.68° from its orbit normal (Cassini state)', () => {
     for (const iso of ['2020-01-01T00:00:00Z', '2026-06-21T00:00:00Z', '2030-01-01T00:00:00Z']) {
       const t = at(iso)
       const pole = column(rotationOf('Moon', t, moon('Moon')), 2)
       const orbitNormal = getMoonOrbitNormal(moon('Moon'), t)
       expect(Math.abs(angleBetween(pole, orbitNormal) - 6.68)).toBeLessThan(0.2)
+      expect(angleBetween(pole, new Cartesian3(0, 0, 1))).toBeCloseTo(1.54, 1)
     }
   })
 })
