@@ -6351,13 +6351,18 @@ function goToHistoricalEvent(
   lastFastTimeSample = undefined
   steadySpinAnchorJulianDay = undefined
   fastTimeHoldSeconds = 0
+  steadySpinStrength = 0
+  nightHideHoldSeconds = 0
+  nightShadingHidden = 0
 
   resetEventClock(
     julianDay
   )
 
+  // Stays up until the clock moves on.
   pingEvent(
-    event
+    event,
+    true
   )
 
   // Show half a year either side so the timeline is in the right era.
