@@ -1267,6 +1267,8 @@ type CameraTuningSettings = {
   zoomStepFraction: number
   orbitDegreesPerPixel: number
   cursorZoomStartAltitudeMultiplier: number
+  flyToEnabled: boolean
+  flyToSeconds: number
 }
 
 function getDerivedIconFadeInPixelDiameter(
@@ -1423,6 +1425,10 @@ const DEFAULT_CAMERA_TUNING_SETTINGS:
   zoomStepFraction: 0.25,
 
   orbitDegreesPerPixel: 0.25,
+
+  flyToEnabled: true,
+
+  flyToSeconds: 2.5,
 
   cursorZoomStartAltitudeMultiplier:
     CURSOR_ZOOM_START_ALTITUDE_MULTIPLIER,
@@ -6152,6 +6158,40 @@ createNumberControl(
   }
 )
 
+createCheckboxControl(
+  cameraSection,
+  'Fly to new target',
+  'Animate the camera from the current body to the new one when you double-click a body. Off switches instantly and keeps the current distance.',
+  () =>
+    cameraTuningSettings
+      .flyToEnabled,
+  (value) => {
+    cameraTuningSettings
+      .flyToEnabled =
+      value
+  }
+)
+
+createNumberControl(
+  cameraSection,
+  'Fly-to seconds',
+  'How long a fly-to takes.',
+  0.25,
+  8,
+  0.25,
+  () =>
+    cameraTuningSettings
+      .flyToSeconds,
+  (value) => {
+    cameraTuningSettings
+      .flyToSeconds =
+      value
+  },
+  {
+    clamp: false,
+  }
+)
+
 settingsPanel.append(
   settingsHeader,
   settingsTargetRow,
@@ -7332,6 +7372,25 @@ const orbitCamera = {
   targetRange: AU,
 }
 
+// A fly-to slides the orbit centre from the previous body to the new one
+// while easing the range from where the camera was to a framing distance.
+// Mid-flight the range swells towards the distance between the two bodies,
+// so long trips pull back to show both ends.
+type CameraFlight = {
+  startOffset: Cartesian3
+  startRange: number
+  peakRange: number
+  startTime: number
+  durationSeconds: number
+}
+
+let cameraFlight:
+  | CameraFlight
+  | undefined
+
+const flightCentreScratch =
+  new Cartesian3()
+
 const orbitUnitScratch =
   new Cartesian3()
 
@@ -7471,14 +7530,30 @@ function applyOrbitCamera() {
     return
   }
 
-  const target =
+  const bodyPosition =
     getEntityRenderPosition(
       entity
     )
 
-  if (!target) {
+  if (!bodyPosition) {
     return
   }
+
+  const target =
+    cameraFlight
+      ? Cartesian3.add(
+          bodyPosition,
+          Cartesian3.multiplyByScalar(
+            cameraFlight.startOffset,
+            1 -
+              getFlightProgress(
+                cameraFlight
+              ),
+            flightCentreScratch
+          ),
+          flightCentreScratch
+        )
+      : bodyPosition
 
   const camera =
     viewer.camera
@@ -7535,6 +7610,100 @@ function applyOrbitCamera() {
   )
 }
 
+function easeInOut(
+  t: number
+) {
+  return t < 0.5
+    ? 4 * t * t * t
+    : 1 - Math.pow(-2 * t + 2, 3) / 2
+}
+
+function getFlightLinearTime(
+  flight: CameraFlight
+) {
+  return Math.min(
+    1,
+    (
+      performance.now() -
+      flight.startTime
+    ) /
+      1000 /
+      Math.max(
+        0.05,
+        flight.durationSeconds
+      )
+  )
+}
+
+function getFlightProgress(
+  flight: CameraFlight
+) {
+  return easeInOut(
+    getFlightLinearTime(
+      flight
+    )
+  )
+}
+
+function updateCameraFlight(
+  flight: CameraFlight
+) {
+  const linear =
+    getFlightLinearTime(
+      flight
+    )
+
+  const progress =
+    easeInOut(
+      linear
+    )
+
+  // Range follows a log-space path from start to the (live) end range, with
+  // a sine-shaped lift towards the peak in the middle of the trip.
+  const startLog =
+    Math.log(
+      flight.startRange
+    )
+  const endLog =
+    Math.log(
+      orbitCamera.targetRange
+    )
+  const baseLog =
+    startLog +
+    (
+      endLog -
+      startLog
+    ) *
+      progress
+  const lift =
+    Math.max(
+      0,
+      Math.log(
+        flight.peakRange
+      ) -
+        Math.max(
+          startLog,
+          endLog
+        )
+    ) *
+    Math.sin(
+      Math.PI *
+        progress
+    )
+
+  orbitCamera.range =
+    Math.exp(
+      baseLog +
+        lift
+    )
+
+  if (linear >= 1) {
+    cameraFlight = undefined
+    orbitCamera.range =
+      orbitCamera.targetRange
+  }
+}
+
 function updateOrbitCamera(
   deltaSeconds: number
 ) {
@@ -7555,6 +7724,16 @@ function updateOrbitCamera(
       orbitCamera.targetRange,
       entity
     )
+
+  if (cameraFlight) {
+    updateCameraFlight(
+      cameraFlight
+    )
+
+    applyOrbitCamera()
+
+    return
+  }
 
   // Ease the height above the closest range in log space, so a zoom across
   // AU and a zoom across metres take the same time.
@@ -8096,14 +8275,99 @@ function trackBody(
 
   clearNativeTrackedEntity()
 
-  centreCameraOnBody(
-    entity,
-    physicalPosition,
-    orbitCamera.range,
+  const previousEntity =
+    activeCameraTargetEntity
+
+  const previousCentre =
+    previousEntity
+      ? getEntityRenderPosition(
+          previousEntity
+        )
+      : undefined
+
+  if (
+    !cameraTuningSettings.flyToEnabled ||
+    !previousEntity ||
+    previousEntity === entity ||
+    !previousCentre
+  ) {
+    cameraFlight = undefined
+
+    centreCameraOnBody(
+      entity,
+      physicalPosition,
+      orbitCamera.range,
+      Cartesian3.clone(
+        viewer.camera.directionWC
+      )
+    )
+
+    return
+  }
+
+  const previousPhysical =
+    Cartesian3.add(
+      previousCentre,
+      renderOrigin,
+      new Cartesian3()
+    )
+
+  const startOffset =
+    Cartesian3.subtract(
+      previousPhysical,
+      physicalPosition,
+      new Cartesian3()
+    )
+
+  const startRange =
+    orbitCamera.range
+
+  const directionWC =
     Cartesian3.clone(
       viewer.camera.directionWC
     )
+
+  centreCameraOnBody(
+    entity,
+    physicalPosition,
+    startRange,
+    directionWC
   )
+
+  // Arrive framing the whole body; the flight eases the range there.
+  orbitCamera.targetRange =
+    clampCameraRange(
+      getWholeBodyCameraRange(
+        getEntityRadius(
+          entity
+        ) ?? 1
+      ),
+      entity
+    )
+
+  cameraFlight = {
+    startOffset,
+    startRange:
+      Math.max(
+        startRange,
+        1
+      ),
+    peakRange:
+      Cartesian3.magnitude(
+        startOffset
+      ) * 0.8,
+    startTime:
+      performance.now(),
+    durationSeconds:
+      cameraTuningSettings.flyToSeconds,
+  }
+
+  // centreCameraOnBody snapped the range; restart from the old one so the
+  // first frame matches where the camera already was.
+  orbitCamera.range =
+    cameraFlight.startRange
+
+  applyOrbitCamera()
 }
 
 function getWholeBodyCameraRange(
@@ -8143,6 +8407,8 @@ function frameBodyAtRange(
   }
 
   clearNativeTrackedEntity()
+
+  cameraFlight = undefined
 
   centreCameraOnBody(
     entity,
