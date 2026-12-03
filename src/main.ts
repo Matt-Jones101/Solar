@@ -59,6 +59,7 @@ import {
 import {
   planets,
   majorMoons,
+  namedBodySpins,
 } from './bodies'
 import {
   degToRad,
@@ -131,6 +132,154 @@ import {
   setBordersEnabled,
   updateHistoricalBorders,
 } from './historicalBorders'
+
+
+// --------------------------------------------------
+// FAST TIME
+// --------------------------------------------------
+//
+// When time runs fast or is scrubbed, two things made the view chaotic:
+// the camera's yaw is fixed to the stars, so the Sun swung round the planet
+// as it moved along its orbit, and planets spun many times a second.
+//
+// Sun-relative camera: while tracking a body, the yaw turns with the body's
+// heliocentric longitude, so the lit side stays where it is on screen.
+//
+// Steady spin: above a threshold rate, planets are drawn at the same time of
+// day (whole rotations from when fast time began), like a strobe. Seasons
+// and orbital motion still show; the surface stops whirling. Normal spin
+// comes back shortly after time slows down or scrubbing stops.
+
+// Two hours of simulated time per real second.
+const FAST_TIME_SECONDS_PER_SECOND = 2 * 3600
+
+// Stay in fast mode this long after the rate drops, so the gaps between
+// mouse moves while scrubbing don't flicker in and out of it.
+const FAST_TIME_HOLD_SECONDS = 0.4
+
+let sunRelativeCameraEnabled = true
+
+let steadySpinEnabled = true
+
+let steadySpinAnchorJulianDay:
+  | number
+  | undefined
+
+let fastTimeHoldSeconds = 0
+
+let lastFastTimeSample:
+  | { julianDay: number, realTime: number }
+  | undefined
+
+function updateFastTimeState() {
+  const julianDay =
+    getJulianDay(
+      viewer.clock.currentTime
+    )
+
+  const realTime =
+    performance.now()
+
+  if (lastFastTimeSample) {
+    const realSeconds =
+      Math.max(
+        (realTime - lastFastTimeSample.realTime) / 1000,
+        1 / 240
+      )
+
+    const rate =
+      Math.abs(
+        julianDay -
+          lastFastTimeSample.julianDay
+      ) *
+      86_400 /
+      realSeconds
+
+    if (rate > FAST_TIME_SECONDS_PER_SECOND) {
+      fastTimeHoldSeconds =
+        FAST_TIME_HOLD_SECONDS
+
+      steadySpinAnchorJulianDay ??=
+        lastFastTimeSample.julianDay
+    } else {
+      fastTimeHoldSeconds -=
+        realSeconds
+
+      if (fastTimeHoldSeconds <= 0) {
+        steadySpinAnchorJulianDay =
+          undefined
+      }
+    }
+  }
+
+  lastFastTimeSample = {
+    julianDay,
+    realTime,
+  }
+
+}
+
+// Earth repeats its look every solar day; other bodies every rotation.
+function getSteadySpinPeriodDays(
+  name: string
+): number | undefined {
+  if (name === 'Earth') {
+    return 1
+  }
+
+  const spin =
+    namedBodySpins[name]
+
+  return spin && name !== 'Moon'
+    ? Math.abs(spin.rotationPeriodHours) / 24
+    : undefined
+}
+
+// The rotation to draw a body with: the true one, or during fast time the
+// one at the same point in its day as when fast time began.
+function getDisplayedBodyRotation(
+  name: string,
+  time: JulianDate
+) {
+  const period =
+    getSteadySpinPeriodDays(
+      name
+    )
+
+  if (
+    !steadySpinEnabled ||
+    steadySpinAnchorJulianDay === undefined ||
+    !period
+  ) {
+    return getBodyRotationMatrix(
+      name,
+      time
+    )
+  }
+
+  const cycles =
+    (
+      getJulianDay(time) -
+      steadySpinAnchorJulianDay
+    ) /
+    period
+
+  // (JulianDate.addDays only moves whole days, so step in seconds.)
+  return getBodyRotationMatrix(
+    name,
+    JulianDate.addSeconds(
+      time,
+      -(cycles - Math.floor(cycles)) * period * 86_400,
+      new JulianDate()
+    )
+  )
+}
+
+let sunFollowTarget:
+  | object
+  | undefined
+
+let sunFollowLongitude = 0
 
 const orbitOverlayCanvas =
   document.createElement('canvas')
@@ -2117,6 +2266,30 @@ createNumberControl(
   }
 )
 
+createCheckboxControl(
+  cameraSection,
+  'Keep the Sun in place',
+  'Turn the camera with the tracked body as it moves round the Sun, so the day side stays put on screen when time runs fast or you scrub the timeline. Off keeps the camera fixed to the stars.',
+  () =>
+    sunRelativeCameraEnabled,
+  (value) => {
+    sunRelativeCameraEnabled =
+      value
+  }
+)
+
+createCheckboxControl(
+  cameraSection,
+  'Steady spin in fast time',
+  'When time runs faster than about two hours a second, or while scrubbing, draw each planet at the same time of day so its surface stops whirling. Seasons and orbits still move.',
+  () =>
+    steadySpinEnabled,
+  (value) => {
+    steadySpinEnabled =
+      value
+  }
+)
+
 const historySection =
   createSettingsSection(
     'History on Earth'
@@ -3158,7 +3331,7 @@ function updateRenderedBodyPositions(
   updateBodyPrimitiveTransform(
     sunBodyPrimitive,
     sunRenderPosition,
-    getBodyRotationMatrix(
+    getDisplayedBodyRotation(
       'Sun',
       currentTime
     )
@@ -3181,7 +3354,7 @@ function updateRenderedBodyPositions(
     )
 
     const rotation =
-      getBodyRotationMatrix(
+      getDisplayedBodyRotation(
         renderData.planet.name,
         currentTime
       )
@@ -5951,7 +6124,7 @@ function applyPendingEarthFocus() {
   }
 
   const rotation =
-    getBodyRotationMatrix(
+    getDisplayedBodyRotation(
       'Earth',
       viewer.clock.currentTime
     )
@@ -6010,6 +6183,11 @@ function goToHistoricalEvent(
       julianDay
     )
 
+  // A jump is not fast time: show the true time of day straight away.
+  lastFastTimeSample = undefined
+  steadySpinAnchorJulianDay = undefined
+  fastTimeHoldSeconds = 0
+
   resetEventClock(
     julianDay
   )
@@ -6058,7 +6236,7 @@ function updateHistoricalEvents() {
   }
 
   const rotation =
-    getBodyRotationMatrix(
+    getDisplayedBodyRotation(
       'Earth',
       viewer.clock.currentTime
     )
@@ -6102,6 +6280,56 @@ function updateHistoricalEvents() {
       earthRenderData.currentPosition
     )
   }
+}
+
+
+// Turn the camera with the tracked body's heliocentric longitude, so the
+// Sun stays in the same direction on screen as time passes.
+function followSunDirection() {
+  const entity =
+    activeCameraTargetEntity
+
+  const position =
+    entity
+      ? getEntityPhysicalPosition(
+          entity
+        )
+      : undefined
+
+  if (
+    !sunRelativeCameraEnabled ||
+    !entity ||
+    !position ||
+    Math.hypot(position.x, position.y) < 1
+  ) {
+    sunFollowTarget = undefined
+    return
+  }
+
+  const longitude =
+    Math.atan2(
+      position.y,
+      position.x
+    )
+
+  if (sunFollowTarget === entity) {
+    let delta =
+      longitude -
+      sunFollowLongitude
+
+    delta -=
+      Math.round(
+        delta / (Math.PI * 2)
+      ) *
+      Math.PI *
+      2
+
+    orbitCamera.yaw +=
+      delta
+  }
+
+  sunFollowTarget = entity
+  sunFollowLongitude = longitude
 }
 
 
@@ -6195,6 +6423,8 @@ viewer.scene.preUpdate.addEventListener(() => {
           )
   }
 
+  updateFastTimeState()
+
   updateRenderOriginForCameraTarget()
 
   updateRenderedBodyPositions(
@@ -6210,6 +6440,8 @@ viewer.scene.preUpdate.addEventListener(() => {
   // --------------------------------------------------
   // CAMERA
   // --------------------------------------------------
+
+  followSunDirection()
 
   applyPendingEarthFocus()
 
